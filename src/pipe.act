@@ -422,7 +422,7 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
                       port: int,
                       on_listen: action(SshPipeListener, ?Exception) -> None,
                       on_accept: action(SshPipeListener, SshListenPipe) -> None,
-                      auth_check: action(str, ?str, ?bytes, action(bool) -> None) -> None,
+                      auth_check: action(str, ?str, ?bytes, str, int, action(bool) -> None) -> None,
                       subsystem: ?str=None,
                       host_keys: ?list[ssh.PrivateKey]=None,
                       host_key_type: str="ed25519",
@@ -430,12 +430,14 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
                       log_handler: ?logging.Handler=None):
     """Accept SSH connections and deliver subsystem channels as Pipes.
 
-    auth_check(user, password, pubkey, respond) decides authentication: password
-    holds the client's password for "password" attempts, pubkey holds the
-    client's public key as an authorized_keys line for (signature-verified)
-    "publickey" attempts. It calls respond(True) to accept or respond(False) to
-    reject; the call may be deferred across asynchronous work (e.g. querying an
-    external authentication service) before responding.
+    auth_check(user, password, pubkey, remote_address, remote_port, respond)
+    decides authentication: password holds the client's password for
+    "password" attempts, pubkey holds the client's public key as an
+    authorized_keys line for (signature-verified) "publickey" attempts, and
+    remote_address and remote_port are the client's address and port, see
+    ssh.AuthRequest. It calls respond(True) to accept or respond(False) to
+    reject; the call may be deferred across asynchronous work (e.g. querying
+    an external authentication service) before responding.
 
     If subsystem is given, only that subsystem is accepted on incoming
     channels; otherwise any subsystem request is accepted. Each accepted
@@ -466,7 +468,7 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
                 sess.accept_auth()
             else:
                 sess.reject_auth("authentication failed")
-        auth_check(req.user, req.password, req.pubkey, respond)
+        auth_check(req.user, req.password, req.pubkey, req.remote_address, req.remote_port, respond)
 
     def _endpoint_for(ch: ssh.ServerChannel) -> ?_SshServerPipeEndpoint:
         for item in _endpoints:

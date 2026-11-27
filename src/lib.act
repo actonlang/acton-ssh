@@ -608,18 +608,24 @@ class AuthRequest():
     has cryptographically verified the client's signature for that key, so the
     handler's sole job is to decide whether the (user, pubkey) pair is
     authorized — typically by comparing pubkey against an authorized_keys set.
-    Respond with session.accept_auth() or session.reject_auth(reason).
+
+    remote_address and remote_port are the client's address and port, in the
+    form of net.TCPListenConnection.endpoints().
     """
     method: str
     user: str
     password: ?str
     pubkey: ?bytes
+    remote_address: str
+    remote_port: int
 
-    def __init__(self, method: str, user: str, password: ?str=None, pubkey: ?bytes=None):
+    def __init__(self, method: str, user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int):
         self.method = method
         self.user = user
         self.password = password
         self.pubkey = pubkey
+        self.remote_address = remote_address
+        self.remote_port = remote_port
 
 
 class PtyRequest():
@@ -1467,9 +1473,11 @@ actor Server(cap: net.TCPListenCap,
         if _server != 0:
             _cleanup_native()
 
-    action def on_session_pending(session_id: u64) -> None:
+    action def on_session_pending(session_id: u64, remote_address: str, remote_port: int) -> None:
         ServerSession(self,
                       session_id,
+                      remote_address,
+                      remote_port,
                       on_auth,
                       on_channel_open,
                       on_exec,
@@ -1487,6 +1495,8 @@ actor Server(cap: net.TCPListenCap,
 
 actor ServerSession(server: Server,
                     session_id: u64,
+                    remote_address: str,
+                    remote_port: int,
                     on_auth: action(ServerSession, AuthRequest) -> None,
                     on_channel_open: action(ServerSession) -> None,
                     on_exec: ?action(ServerSession, ServerChannel, str) -> None=None,
