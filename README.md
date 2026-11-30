@@ -288,7 +288,8 @@ the server generates an ephemeral in-memory key using `host_key_type` and
   client asked for no terminal. Without `on_shell` the server refuses
   terminal and shell requests.
 - **`AuthRequest`** — `method` ("password"/"publickey"), `user`, `password?`,
-  `pubkey?` (an authorized_keys `"<type> <base64>"` line).
+  `pubkey?` (an authorized_keys `"<type> <base64>"` line), and the client's
+  `remote_address` and `remote_port`.
 - **`HostKeyInfo`** — `key_type`, `fingerprint`. Host-key states:
   `HOSTKEY_OK`, `HOSTKEY_UNKNOWN`, `HOSTKEY_NOT_FOUND`, `HOSTKEY_CHANGED`,
   `HOSTKEY_OTHER`, `HOSTKEY_ERROR`.
