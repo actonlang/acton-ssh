@@ -13,12 +13,12 @@ PIPE_PASS = "pipepass"
 
 
 actor _PipeAuth():
-    def check(user: str, password: ?str, pubkey: ?bytes, respond: action(bool) -> None):
+    def check(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
         respond(user == PIPE_USER and password == PIPE_PASS)
 
 
 actor _PipeAuthStall():
-    def check(user: str, password: ?str, pubkey: ?bytes, respond: action(bool) -> None):
+    def check(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
         # Never respond: the server session stays in authentication
         pass
 
@@ -815,3 +815,68 @@ actor PipeWriteWhileOpeningTester(t: testing.EnvT):
             on_session_close,
         )
         after 2.5: on_timeout()
+
+
+actor PipeAuthAddressTester(t: testing.EnvT):
+    """auth_check gets the client's address and port."""
+    var done = False
+    var listener: ?sshpipe.SshPipeListener = None
+    var client_pipe: ?sshpipe.SshPipe = None
+    var bound = 0
+
+    def finish(err: ?str):
+        if done:
+            return
+        done = True
+        cp = client_pipe
+        if cp is not None:
+            cp.close(None)
+        l = listener
+        if l is not None:
+            l.close()
+        if err is not None:
+            t.failure(ValueError(err))
+        else:
+            t.success()
+
+    def check(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
+        respond(True)
+        if remote_address != "127.0.0.1" or remote_port <= 0 or remote_port == bound:
+            finish("auth_check got {remote_address} port {remote_port}, server is on port {bound}")
+        else:
+            finish(None)
+
+    def _client_read(err: ?Exception, data: ?bytes):
+        pass
+
+    def on_accept(l: sshpipe.SshPipeListener, p: sshpipe.SshListenPipe):
+        pass
+
+    def on_listen(l: sshpipe.SshPipeListener, err: ?Exception):
+        if err is not None:
+            finish("listen error: {err}")
+            return
+        bound = int(await async l.bound_port())
+        client_pipe = sshpipe.SshPipe(
+            net.TCPConnectCap(net.TCPCap(net.NetCap(t.env.cap))),
+            address="127.0.0.1",
+            port=bound,
+            username=PIPE_USER,
+            password=PIPE_PASS,
+            subsystem="echo",
+            host_key_check=sshpipe.HOST_KEY_CHECK_NONE,
+            log_handler=t.log_handler)
+        cp = client_pipe
+        if cp is not None:
+            cp.read_cb(_client_read)
+
+    def __startup__():
+        listener = sshpipe.SshPipeListener(
+            net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))),
+            address="127.0.0.1",
+            port=0,
+            on_listen=on_listen,
+            on_accept=on_accept,
+            auth_check=check,
+            subsystem="echo",
+            log_handler=t.log_handler)

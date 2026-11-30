@@ -96,7 +96,7 @@ class _Checker(object):
 
 
 actor _OrderAuth():
-    def check(user: str, password: ?str, pubkey: ?bytes, respond: action(bool) -> None):
+    def check(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
         respond(user == ORDER_USER and password == ORDER_PASS)
 
 

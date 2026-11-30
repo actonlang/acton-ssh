@@ -151,6 +151,8 @@ uv_loop_t *get_uv_loop(void);
 #define SSH_ATTACH_TIMEOUT_SEC 5.0
 #define SSH_KEYEX_TIMEOUT_SEC 2.0
 #define SSH_SERVER_ACCEPT_LIMIT 64
+/* Longest address string: an IPv6 address with a zone (fe80::1%eth0) */
+#define SSH_ADDRSTRLEN (INET6_ADDRSTRLEN + UV_IF_NAMESIZE)
 static int ssh_debug_enabled = 0;
 static int ssh_libssh_log_level = SSH_LOG_NOLOG;
 
@@ -231,11 +233,14 @@ typedef struct ssh_channel_ctx {
     int open_succeeded;
     int close_notified;
     size_t write_buffered;
+    /* Bytes of all writes that ssh_channel_write has accepted so far. */
+    size_t write_sent;
     $action2 on_open;
     $action2 on_close;
     $action2 on_stdout;
     $action2 on_stderr;
     $action3 on_exit;
+    $action2 on_write_progress;
     write_chunk_t *write_head;
     write_chunk_t *write_tail;
 } ssh_channel_ctx;
@@ -1120,6 +1125,14 @@ static void channel_notify_error(ssh_channel_ctx *ch, const char *msg) {
         channel_notify_open(ch, msg);
 }
 
+static void channel_notify_write_progress(ssh_channel_ctx *ch) {
+    if (ch->on_write_progress == NULL)
+        return;
+    sshQ_libQ_Channel actor = channel_actor_ref(ch);
+    $action2 f = ($action2)ch->on_write_progress;
+    SSH_DELIVER(f, actor, toB_int((long)ch->write_sent));
+}
+
 static void channel_notify_exit(ssh_channel_ctx *ch, int exit_status, B_str signal) {
     if (ch->exit_sent)
         return;
@@ -1310,6 +1323,7 @@ static void channel_finalize(ssh_client_ctx *c, ssh_channel_ctx *ch) {
     ch->on_stdout = NULL;
     ch->on_stderr = NULL;
     ch->on_exit = NULL;
+    ch->on_write_progress = NULL;
     (void)c;
 }
 
@@ -1371,6 +1385,7 @@ static void channel_try_write(ssh_client_ctx *c, ssh_channel_ctx *ch) {
         int rc = ssh_channel_write(ch->channel, chunk->data->str + chunk->offset, (uint32_t)remaining);
         if (rc > 0) {
             chunk->offset += (size_t)rc;
+            ch->write_sent += (size_t)rc;
             if (ch->write_buffered >= (size_t)rc)
                 ch->write_buffered -= (size_t)rc;
             else
@@ -1522,9 +1537,13 @@ static void channel_drive(ssh_client_ctx *c, ssh_channel_ctx *ch) {
         }
 
         if (ch->write_head != NULL) {
+            size_t sent = ch->write_sent;
             channel_try_write(c, ch);
             if (ch->state == CHAN_STATE_ERROR)
                 return;
+            /* One report per pass, however many writes the pass made. */
+            if (ch->write_sent != sent)
+                channel_notify_write_progress(ch);
         }
 
         if (ch->send_eof && !ch->eof_sent && ch->write_head == NULL &&
@@ -2793,7 +2812,8 @@ $R sshQ_libQ_ClientD_channel_createG_local(sshQ_libQ_Client self, $Cont c$cont, 
                                       $action on_stdout,
                                       $action on_stderr,
                                       $action on_exit,
-                                      $action on_close) {
+                                      $action on_close,
+                                      $action on_write_progress) {
     ssh_client_ctx *c = client_from_actor(self);
     if (c == NULL) {
         if (on_open) {
@@ -2829,6 +2849,7 @@ $R sshQ_libQ_ClientD_channel_createG_local(sshQ_libQ_Client self, $Cont c$cont, 
     ch->on_stdout = ($action2)on_stdout;
     ch->on_stderr = ($action2)on_stderr;
     ch->on_exit = ($action3)on_exit;
+    ch->on_write_progress = ($action2)on_write_progress;
 
     ch->next = c->channels;
     ACTON_STORE(c, c->channels, ch);
@@ -3813,13 +3834,16 @@ static void session_drive(ssh_server_session_ctx *s) {
 #pragma clang diagnostic pop
 #endif
                 s->pending_auth = msg;
+                sshQ_libQ_ServerSession actor = session_actor_ref(s);
                 sshQ_libQ_AuthRequest req = sshQ_libQ_AuthRequestG_new(
                     actStrFromCString("password"),
                     actStrFromCStringCopy(user ? user : ""),
                     pass ? actStrFromCStringCopy(pass) : B_None,
-                    B_None);
+                    B_None,
+                    actor->remote_address,
+                    actor->remote_port);
                 $action2 f = ($action2)s->on_auth;
-                SSH_DELIVER(f, session_actor_ref(s), req);
+                SSH_DELIVER(f, actor, req);
                 session_update_poll(s);
                 return;
             }
@@ -3868,13 +3892,16 @@ static void session_drive(ssh_server_session_ctx *s) {
 #endif
                 B_bytes pkbytes = session_pubkey_authkeys_bytes(pubkey);
                 s->pending_auth = msg;
+                sshQ_libQ_ServerSession actor = session_actor_ref(s);
                 sshQ_libQ_AuthRequest req = sshQ_libQ_AuthRequestG_new(
                     actStrFromCString("publickey"),
                     actStrFromCStringCopy(pkuser ? pkuser : ""),
                     B_None,
-                    pkbytes);
+                    pkbytes,
+                    actor->remote_address,
+                    actor->remote_port);
                 $action2 f = ($action2)s->on_auth;
-                SSH_DELIVER(f, session_actor_ref(s), req);
+                SSH_DELIVER(f, actor, req);
                 session_update_poll(s);
                 return;
             }
@@ -4097,13 +4124,48 @@ static void server_poll_cb(uv_poll_t *handle, int status, int events) {
         server_accept(s);
 }
 
+/* Formats an IPv4 or IPv6 socket address into addrbuf and sets *port, like
+ * Acton's net does for endpoints(). An IPv6 address with a scope, like a
+ * link-local address, gets its zone: fe80::1%eth0. Returns 0, or a libuv
+ * error code. */
+static int sockaddr_address_port(const struct sockaddr *addr, char *addrbuf,
+                                 size_t addrbuf_len, int *port) {
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *addr4 = (const struct sockaddr_in *)addr;
+        int r = uv_ip4_name(addr4, addrbuf, addrbuf_len);
+        if (r != 0)
+            return r;
+        *port = (int)ntohs(addr4->sin_port);
+        return 0;
+    }
+    if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *addr6 = (const struct sockaddr_in6 *)addr;
+        int r = uv_ip6_name(addr6, addrbuf, addrbuf_len);
+        if (r != 0)
+            return r;
+        if (addr6->sin6_scope_id != 0) {
+            size_t len = strlen(addrbuf);
+            char zone[UV_IF_NAMESIZE];
+            size_t zone_len = sizeof(zone);
+            if (uv_if_indextoname(addr6->sin6_scope_id, zone, &zone_len) != 0)
+                snprintf(zone, sizeof(zone), "%u", (unsigned)addr6->sin6_scope_id);
+            snprintf(addrbuf + len, addrbuf_len - len, "%%%s", zone);
+        }
+        *port = (int)ntohs(addr6->sin6_port);
+        return 0;
+    }
+    return UV_EINVAL;
+}
+
 static void server_accept(ssh_server_ctx *s) {
     if (s == NULL || s->state != SERVER_STATE_LISTENING)
         return;
 
     int accepted = 0;
     while (accepted < SSH_SERVER_ACCEPT_LIMIT) {
-        socket_t fd = accept(s->fd, NULL, NULL);
+        struct sockaddr_storage remote;
+        socklen_t remote_len = sizeof(remote);
+        socket_t fd = accept(s->fd, (struct sockaddr *)&remote, &remote_len);
         if (fd == SSH_INVALID_SOCKET) {
             if (errno == EINTR) {
                 continue;
@@ -4127,6 +4189,15 @@ static void server_accept(ssh_server_ctx *s) {
 
         if (fd_set_nonblocking(fd) != 0) {
             log_warn("SSH accept: failed to set accepted fd nonblocking");
+            close(fd);
+            continue;
+        }
+
+        char remote_address[SSH_ADDRSTRLEN] = {0};
+        int remote_port = 0;
+        if (sockaddr_address_port((struct sockaddr *)&remote, remote_address,
+                                  sizeof(remote_address), &remote_port) != 0) {
+            log_warn("SSH accept: failed to read the client's address");
             close(fd);
             continue;
         }
@@ -4181,7 +4252,9 @@ static void server_accept(ssh_server_ctx *s) {
         ACTON_STORE(s, s->sessions, sess);
 
         if (act) {
-            act->$class->on_session_pending(act, sess->pending_id);
+            act->$class->on_session_pending(act, sess->pending_id,
+                                            actStrFromCStringCopy(remote_address),
+                                            remote_port);
         }
     }
 }
