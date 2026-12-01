@@ -1,0 +1,12 @@
+import testing
+import lib as ssh
+
+
+def _test_inherited_algorithm_show():
+    cipher: ssh.Algorithm = ssh.Cipher("aes128-ctr")
+    testing.assertEqual(str(cipher), "aes128-ctr")
+    testing.assertEqual(str(ssh.Mac("hmac-sha2-256")), "hmac-sha2-256")
+    testing.assertTrue(repr(cipher).startswith("<ssh.lib.Cipher object at "))
+    # Algorithm names are consumed by the native transport configuration.
+    config = ssh.TransportConfig(ciphers=[ssh.Cipher("aes128-ctr")])
+    testing.assertEqual([str(item) for item in config.ciphers], ["aes128-ctr"])
