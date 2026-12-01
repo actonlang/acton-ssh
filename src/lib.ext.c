@@ -84,7 +84,7 @@
  *       into the uv handles without a barrier, inside its calls and inside
  *       uv_run, so every uv handle comes from acton_malloc_rescanned(): every
  *       collection rescans that memory. Our own code stores a GC pointer into
- *       GC memory (a ctx struct, a write chunk, or the u64 field of an actor
+ *       GC memory (a ctx struct, a write chunk, or the ?cptr field of an actor
  *       that holds a ctx) with ACTON_STORE. These stores need no barrier: a
  *       store into an object that the same function allocated and still
  *       holds in a local variable, a store of NULL, an integer or a libssh
@@ -97,12 +97,20 @@
  *     (handle->data -> ctx -> actor), so the actor stays alive while it has an
  *     open session even if the application drops its own reference, matching
  *     net.TCPConnection. finalize() nulls the actor pointer and frees the
- *     handles, after which the actor becomes collectable; collection of an
- *     actor the app dropped runs __cleanup__ -> _cleanup_native -> close.
- *     A channel context also holds the callbacks it delivers to, which refer
- *     to the actor that uses the channel. Channel finalize nulls them too,
- *     because the context stays on its client's or session's
+ *     handles. A channel context also holds the callbacks it delivers to,
+ *     which refer to the actor that uses the channel. Channel finalize nulls
+ *     them too, because the context stays on its client's or session's
  *     retired_channels list until that client or session finalizes.
+ *   - Each actor keeps its context in a ?cptr attribute (_client, _server,
+ *     _session_id, _channel_id), which keeps the context alive as an object
+ *     reference does. It is None, NULL in C, while the actor has no context:
+ *     until the context is made, after finalize, and after a --db restore,
+ *     which gives back a ?cptr as None. While the actor holds its context,
+ *     it reaches itself through the context's actor pointer, and the
+ *     collector neither runs the finalizer of an object that reaches
+ *     itself nor frees that object. So the finalizer of the actor, which
+ *     sends __cleanup__, runs only while the attribute is None, and
+ *     __cleanup__ then finds no context to close.
  *
  * Config & filesystem
  *   - libssh config processing is disabled. Private keys, host keys, and
@@ -630,25 +638,19 @@ static const char *hostkey_state_str(enum ssh_known_hosts_e state) {
 static ssh_client_ctx *client_from_actor(sshQ_libQ_Client self) {
     if (self == NULL)
         return NULL;
-    if (self->_client == 0)
-        return NULL;
-    return (ssh_client_ctx *)(uintptr_t)self->_client;
+    return self->_client;
 }
 
 static ssh_channel_ctx *channel_from_actor(sshQ_libQ_Channel channel) {
     if (channel == NULL)
         return NULL;
-    if (channel->_channel_id == 0)
-        return NULL;
-    return (ssh_channel_ctx *)(uintptr_t)channel->_channel_id;
+    return channel->_channel_id;
 }
 
 static ssh_server_ctx *server_from_actor(sshQ_libQ_Server self) {
     if (self == NULL)
         return NULL;
-    if (self->_server == 0)
-        return NULL;
-    return (ssh_server_ctx *)(uintptr_t)self->_server;
+    return self->_server;
 }
 
 static ssh_server_session_ctx *session_from_pending_token(ssh_server_ctx *server, uint64_t token) {
@@ -668,17 +670,13 @@ static ssh_server_session_ctx *session_from_pending_token(ssh_server_ctx *server
 static ssh_server_session_ctx *session_from_actor(sshQ_libQ_ServerSession self) {
     if (self == NULL)
         return NULL;
-    if (self->_session_id == 0)
-        return NULL;
-    return (ssh_server_session_ctx *)(uintptr_t)self->_session_id;
+    return self->_session_id;
 }
 
 static ssh_server_channel_ctx *server_channel_from_actor(sshQ_libQ_ServerChannel channel) {
     if (channel == NULL)
         return NULL;
-    if (channel->_channel_id == 0)
-        return NULL;
-    return (ssh_server_channel_ctx *)(uintptr_t)channel->_channel_id;
+    return channel->_channel_id;
 }
 
 static ssh_server_channel_ctx *server_channel_from_ssh(ssh_server_session_ctx *s, ssh_channel chan) {
@@ -1297,7 +1295,7 @@ static void channel_finalize(ssh_client_ctx *c, ssh_channel_ctx *ch) {
     }
     ch->state = CHAN_STATE_CLOSED;
     if (actor)
-        actor->_channel_id = 0;
+        actor->_channel_id = NULL;
 
     /* Teardown callback ordering contract: on_exit first, then stream EOFs,
      * then on_close. RunCommand and similar consumers depend on this. */
@@ -2493,7 +2491,7 @@ static void client_finalize(ssh_client_ctx *c) {
     c->state = CLIENT_STATE_CLOSED;
     sshQ_libQ_Client actor = client_actor_ref(c);
     if (actor)
-        actor->_client = 0;
+        actor->_client = NULL;
     c->actor = NULL;
     client_maybe_release(c);
 }
@@ -2648,7 +2646,7 @@ $R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont) {
     c->close_timeout = self->_close_timeout;
     c->max_write_buffer = self->_max_write_buffer;
 
-    ACTON_STORE(self, self->_client, (uint64_t)(uintptr_t)c);
+    ACTON_STORE(self, self->_client, c);
 
     c->session = ssh_new();
     if (c->session == NULL) {
@@ -2854,7 +2852,7 @@ $R sshQ_libQ_ClientD_channel_createG_local(sshQ_libQ_Client self, $Cont c$cont, 
     ch->next = c->channels;
     ACTON_STORE(c, c->channels, ch);
 
-    ACTON_STORE(channel, channel->_channel_id, (uint64_t)(uintptr_t)ch);
+    ACTON_STORE(channel, channel->_channel_id, ch);
 
     if (c->state == CLIENT_STATE_READY)
         client_drive(c);
@@ -3203,7 +3201,7 @@ static void server_channel_finalize(ssh_server_channel_ctx *ch) {
     }
     ch->state = SCHAN_STATE_CLOSED;
     if (actor)
-        actor->_channel_id = 0;
+        actor->_channel_id = NULL;
     if (!ch->stdout_eof && ch->on_data) {
         $action2 f = ($action2)ch->on_data;
         SSH_DELIVER(f, actor, B_None);
@@ -4296,7 +4294,7 @@ static void server_finalize(ssh_server_ctx *s) {
     s->state = SERVER_STATE_CLOSED;
     sshQ_libQ_Server actor = server_actor_ref(s);
     if (actor)
-        actor->_server = 0;
+        actor->_server = NULL;
     s->actor = NULL;
     server_maybe_release(s);
 }
@@ -4323,7 +4321,7 @@ static void session_finalize(ssh_server_session_ctx *s) {
     s->pending_id = 0;
     sshQ_libQ_ServerSession actor = session_actor_ref(s);
     if (actor)
-        actor->_session_id = 0;
+        actor->_session_id = NULL;
     s->actor = NULL;
     session_maybe_release(s);
 }
@@ -4507,7 +4505,7 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont) {
     s->max_channels_per_session = self->_max_channels_per_session;
     s->max_write_buffer = self->_max_write_buffer;
 
-    ACTON_STORE(self, self->_server, (uint64_t)(uintptr_t)s);
+    ACTON_STORE(self, self->_server, s);
 
     s->bind = ssh_bind_new();
     if (s->bind == NULL) {
@@ -4691,7 +4689,7 @@ $R sshQ_libQ_ServerSessionD__attachG_local(sshQ_libQ_ServerSession self, $Cont c
         return $R_CONT(c$cont, B_None);
     }
     ACTON_STORE(s, s->actor, self);
-    ACTON_STORE(self, self->_session_id, (uint64_t)(uintptr_t)s);
+    ACTON_STORE(self, self->_session_id, s);
     s->attached = 1;
     s->pending_id = 0;
     ACTON_STORE(s, s->on_auth, ($action2)self->_on_auth);
@@ -4823,7 +4821,7 @@ $R sshQ_libQ_ServerSessionD_accept_channel_openG_local(sshQ_libQ_ServerSession s
 
     ch->next = s->channels;
     ACTON_STORE(s, s->channels, ch);
-    ACTON_STORE(channel, channel->_channel_id, (uint64_t)(uintptr_t)ch);
+    ACTON_STORE(channel, channel->_channel_id, ch);
 
     session_drive(s);
     return $R_CONT(c$cont, B_None);

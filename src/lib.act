@@ -695,7 +695,7 @@ actor Client(cap: net.TCPConnectCap,
     """
 
     # Pointer to the native client context (opaque)
-    var _client: u64 = 0
+    var _client: ?cptr = None
     var _host: str = host
     var _username: str = username
     var _password: ?str = password
@@ -745,7 +745,7 @@ actor Client(cap: net.TCPConnectCap,
         NotImplemented
 
     action def __cleanup__() -> None:
-        if _client != 0:
+        if _client is not None:
             _cleanup_native()
 
     # Internal channel operations (used by Channel actor)
@@ -813,7 +813,7 @@ actor Channel(client: Client,
     """
 
     # Pointer to the native channel context (opaque)
-    var _channel_id: u64 = 0
+    var _channel_id: ?cptr = None
     var _on_open: action(Channel, ?str) -> None = on_open
     var _on_stdout: action(Channel, ?bytes) -> None = on_stdout
     var _on_stderr: action(Channel, ?bytes) -> None = on_stderr
@@ -865,7 +865,7 @@ actor Channel(client: Client,
         NotImplemented
 
     action def __cleanup__() -> None:
-        if _channel_id != 0:
+        if _channel_id is not None:
             _cleanup_native()
 
     def __startup__():
@@ -1429,7 +1429,7 @@ actor Server(cap: net.TCPListenCap,
     contains the same shared negotiation and rekey settings used by Client.
     """
 
-    var _server: u64 = 0
+    var _server: ?cptr = None
     var _bound_port: u16 = 0
     var _host: str = host
     var _port: u16 = port
@@ -1476,7 +1476,7 @@ actor Server(cap: net.TCPListenCap,
         NotImplemented
 
     action def __cleanup__() -> None:
-        if _server != 0:
+        if _server is not None:
             _cleanup_native()
 
     action def on_session_pending(session_id: u64, remote_address: str, remote_port: int) -> None:
@@ -1516,7 +1516,7 @@ actor ServerSession(server: Server,
     callbacks. All channel operations are delegated through this actor.
     """
 
-    var _session_id: u64 = 0
+    var _session_id: ?cptr = None
     var _on_auth: action(ServerSession, AuthRequest) -> None = on_auth
     var _on_channel_open: action(ServerSession) -> None = on_channel_open
     var _on_exec: ?action(ServerSession, ServerChannel, str) -> None = on_exec
@@ -1535,7 +1535,7 @@ actor ServerSession(server: Server,
 
     action def _attach_ready() -> None:
         _attach(session_id)
-        if _session_id != 0:
+        if _session_id is not None:
             server.on_session_ready(self)
             _drive_attached()
 
@@ -1570,7 +1570,7 @@ actor ServerSession(server: Server,
         NotImplemented
 
     action def __cleanup__() -> None:
-        if _session_id != 0:
+        if _session_id is not None:
             _cleanup_native()
 
     # Internal channel operations (used by ServerChannel actor)
@@ -1614,7 +1614,7 @@ actor ServerChannel(session: ServerSession,
     rows) delivers a new terminal size from the client of a shell.
     """
 
-    var _channel_id: u64 = 0
+    var _channel_id: ?cptr = None
     var _on_data: action(ServerChannel, ?bytes) -> None = on_data
     var _on_stderr: action(ServerChannel, ?bytes) -> None = on_stderr
     var _on_close: action(ServerChannel, str) -> None = on_close
@@ -1656,5 +1656,5 @@ actor ServerChannel(session: ServerSession,
         NotImplemented
 
     action def __cleanup__() -> None:
-        if _channel_id != 0:
+        if _channel_id is not None:
             _cleanup_native()
