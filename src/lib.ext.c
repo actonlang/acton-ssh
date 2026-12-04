@@ -379,7 +379,6 @@ typedef struct ssh_server_session_ctx {
     session_state_t state;
     int attached;
     int fd;
-    int owner_wt;
     int write_ready;
     int close_notified;
     int close_finalized;
@@ -4237,7 +4236,6 @@ static void server_accept(ssh_server_ctx *s) {
         sess->state = SESSION_STATE_KEYEX;
         sess->pending_id = alloc_pending_session_id();
         sess->fd = ssh_get_fd(session);
-        sess->owner_wt = act ? (int)act->$affinity : 0;
         sess->auth_timeout = act ? act->_auth_timeout : 0.0;
         if (sess->fd < 0) {
             log_warn("SSH accept: failed to get accepted session fd");
@@ -4667,14 +4665,14 @@ $R sshQ_libQ_ServerD__cleanup_nativeG_local(sshQ_libQ_Server self, $Cont c$cont)
     return $R_CONT(c$cont, B_None);
 }
 
+/* A new actor is not pinned to a worker, so any worker can run the
+ * __startup__ that calls this. The session's context, its attach timer and
+ * the Server's list of sessions belong to the Server's worker, so pin the
+ * session to that worker without reading any of them here. The Server
+ * pinned itself in its own __startup__, before it accepted the
+ * connection. */
 $R sshQ_libQ_ServerSessionD__pin_affinityG_local(sshQ_libQ_ServerSession self, $Cont c$cont) {
-    ssh_server_ctx *server = server_from_actor(self->server);
-    ssh_server_session_ctx *s = session_from_pending_token(server, self->session_id);
-    if (s != NULL && s->owner_wt >= 0) {
-        set_actor_affinity(s->owner_wt);
-    } else {
-        pin_actor_affinity();
-    }
+    set_actor_affinity((int)self->server->$affinity);
     return $R_CONT(c$cont, B_None);
 }
 
