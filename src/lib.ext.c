@@ -2745,6 +2745,8 @@ $R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont) {
     if (uv_rc != 0) {
         char errmsg[256] = {0};
         uv_strerror_r(uv_rc, errmsg + strlen(errmsg), sizeof(errmsg) - strlen(errmsg));
+        acton_free(c->poll);
+        c->poll = NULL;
         client_fail(c, CLIENT_ERR_OS, errmsg);
         return $R_CONT(c$cont, B_None);
     }
@@ -4629,6 +4631,8 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont) {
     if (uv_rc != 0) {
         char errmsg[256] = {0};
         uv_strerror_r(uv_rc, errmsg + strlen(errmsg), sizeof(errmsg) - strlen(errmsg));
+        acton_free(s->poll);
+        s->poll = NULL;
         server_fail(s, errmsg);
         return $R_CONT(c$cont, B_None);
     }
