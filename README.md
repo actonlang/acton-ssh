@@ -252,8 +252,9 @@ the server generates an ephemeral in-memory key using `host_key_type` and
   `request_exec(cmd)`, `request_shell(...)`, `request_subsystem(name)`,
   `change_pty_size(cols, rows)`, `write(data)`, `send_eof()`, `close()`.
   `?bytes` callbacks deliver `None` for EOF. Teardown order: `on_exit`, then
-  stream EOFs, then `on_close`. `on_write_progress(channel, n)` reports the
-  bytes of all writes sent so far each time that number grows.
+  stream EOFs, then `on_close`, but after a restore from the database
+  `on_close(channel, "resume")` comes alone. `on_write_progress(channel, n)`
+  reports the bytes of all writes sent so far each time that number grows.
 - **`RunCommand(client, cmd, on_exit, timeout?)`** — buffers stdout/stderr and
   reports once: `on_exit(channel, code, signal?, stdout, stderr, error?)`.
 - **`ScpPut(client, remote_path, data, on_done, mode="0644", name?, timeout?, on_progress?)`**
@@ -314,6 +315,14 @@ connect→exec→close cycles for leak checking. `src/fanout.act` runs such
 cycles on many concurrent connections; under the write-barrier checker
 (`ACTON_GC_CHECK=1 ./out/bin/fanout`) it also covers the uv handles, which
 the test suite alone does not.
+
+`src/db_resume.act` is an app that holds SSH connections, listeners,
+sessions and channels, and `src/db_resume_check.act` restores it from a
+database twice: after `acton build --db`,
+`./out/bin/db_resume_check "$(command -v actondb)" ./out/bin/db_resume` runs
+three `actondb` nodes, kills the app and starts it again, twice. It checks
+that the first restore gives each expected report once, with "resume", and
+the second none.
 
 ## Debugging
 

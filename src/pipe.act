@@ -444,6 +444,11 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
     channel is wrapped in an SshListenPipe and passed to on_accept; the
     connected signal is emitted on the pipe once the subsystem request is
     granted.
+
+    on_listen(self, None) reports that the listener listens, and an OSError
+    that it does not: that listening failed, or that the server stopped
+    other than by close(), as after a restore from the database
+    (OSError("resume")).
     """
     _log = logging.Logger(log_handler)
 
@@ -457,7 +462,12 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
             on_listen(self, None)
 
     def _on_server_close(s: ssh.Server, reason: str):
-        pass
+        # close() sets server to None in the message that closes it, so only
+        # a server that stopped by itself, or was restored from the database
+        # ("resume"), gets here with server set
+        if server is not None:
+            server = None
+            on_listen(self, OSError(reason))
 
     def _on_session(sess: ssh.ServerSession):
         pass

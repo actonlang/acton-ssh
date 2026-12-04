@@ -55,6 +55,26 @@ Callback ordering and semantics:
     exactly once for channels that opened successfully.
   - on_connect is delivered exactly once; on_close only after a successful
     connect. Failures before that are reported through on_connect(err).
+  - on_connect, on_listen, on_open and the on_close callbacks pass through
+    the actor that they report on, which records the report before it
+    calls the callback. All other callbacks except on_session come
+    straight from the connection. So the reports of two actors, such as
+    the on_close of a Channel and the on_close of its Client, come in no
+    fixed order, and on_open(None) can come after data or
+    on_write_progress of a channel that was used before on_open.
+  - After a restore from the database (acton --db) no restored actor of
+    this module has a connection, listener or channel, and none makes a
+    new one. Each reports that once, with the reason "resume"
+    (OSError("resume") for Client.on_connect), through on_connect,
+    on_listen, on_open or on_close, whichever its owner would get next. A
+    restored channel gets on_close("resume") with none of the on_exit and
+    end-of-stream callbacks of a teardown before it, and the reports of
+    different actors come in no fixed order. An actor whose last callback
+    has fired reports nothing, and neither does a ServerSession that
+    on_session has not reported. Calls on a restored actor do nothing, but
+    a Channel made on a restored Client gets an error through on_open.
+    RunCommand, ScpPut and ScpGet handle the report of their channel as
+    any other end of the channel.
 
 Flow control:
   - Channel writes are buffered internally and flushed as the SSH window
@@ -692,6 +712,11 @@ actor Client(cap: net.TCPConnectCap,
     and @revoked marker lines are ignored, as in libssh itself. private_keys are
     tried in order. transport contains only shared negotiation and rekey
     settings.
+
+    After a restore from the database the Client has lost its connection
+    and does not connect again. If on_connect had not fired, it fires with
+    OSError("resume"), and if the Client had connected and on_close had not
+    fired, on_close fires with "resume".
     """
 
     # Pointer to the native client context (opaque)
@@ -718,16 +743,42 @@ actor Client(cap: net.TCPConnectCap,
     var _keepalive_enabled: bool = keepalive_enabled
     var _close_timeout: float = close_timeout
     var _max_write_buffer: int = max_write_buffer
-    var _on_connect: action(Client, ?Exception) -> None = on_connect
-    var _on_close: action(Client, str) -> None = on_close
     var _on_hostkey: ?action(Client, str, HostKeyInfo) -> None = on_hostkey
+    # What _resume reports from after a restore from the database:
+    # _connected is set when on_connect(None) fires, _ended when
+    # on_connect(err) or on_close fires
+    var _connected = False
+    var _ended = False
+    # Set by __resume__: a Client restored from the database does not
+    # connect again
+    var _restored = False
 
     proc def _pin_affinity() -> None:
         NotImplemented
 
-    proc def _init() -> None:
-        """Initialize the SSH client"""
+    proc def _init(report_connect: action(Client, ?Exception) -> None,
+                   report_close: action(Client, str) -> None) -> None:
+        """Initialize the SSH client
+
+        The native context delivers on_connect and on_close to
+        report_connect and report_close. Only the context holds them, and
+        the Client holds the context only until the session ends: an actor
+        with __cleanup__ that reaches itself, as it would through one of its
+        own actions in an attribute, is never finalized or collected.
+        """
         NotImplemented
+
+    # The native context delivers on_connect and on_close to these. Each
+    # records the report in the message that sends it on, so that the
+    # database holds both or neither.
+    action def _report_connect(c: Client, err: ?Exception) -> None:
+        _connected = err is None
+        _ended = err is not None
+        on_connect(self, err)
+
+    action def _report_close(c: Client, reason: str) -> None:
+        _ended = True
+        on_close(self, reason)
 
     action def accept_hostkey() -> None:
         """Accept the currently pending host key (not persisted)"""
@@ -785,9 +836,22 @@ actor Client(cap: net.TCPConnectCap,
     action def channel_close(channel: Channel) -> None:
         NotImplemented
 
+    action def _resume() -> None:
+        if _ended:
+            return
+        _ended = True
+        if _connected:
+            on_close(self, "resume")
+        else:
+            on_connect(self, OSError("resume"))
+
+    mut def __resume__() -> None:
+        NotImplemented
+
     def __startup__():
-        _pin_affinity()
-        _init()
+        if not _restored:
+            _pin_affinity()
+            _init(_report_connect, _report_close)
 
 
 actor Channel(client: Client,
@@ -810,19 +874,44 @@ actor Channel(client: Client,
     libssh accepts no more than the peer's channel window allows, and the
     channel gives it more only when it has passed the bytes before to the
     socket.
+
+    After a restore from the database the channel is gone. If on_open had
+    not fired, it fires with "resume", and if the channel had opened and
+    on_close had not fired, on_close fires with "resume", with no on_exit,
+    on_stdout(None) or on_stderr(None) before it. When the Client reports
+    the restore too, the two reports come in no fixed order.
     """
 
     # Pointer to the native channel context (opaque)
     var _channel_id: ?cptr = None
-    var _on_open: action(Channel, ?str) -> None = on_open
     var _on_stdout: action(Channel, ?bytes) -> None = on_stdout
     var _on_stderr: action(Channel, ?bytes) -> None = on_stderr
     var _on_exit: action(Channel, int, ?str) -> None = on_exit
-    var _on_close: action(Channel, str) -> None = on_close
     var _on_write_progress: ?action(Channel, int) -> None = on_write_progress
+    # What _resume reports from after a restore from the database: _opened
+    # is set when on_open(None) fires, _ended when on_open(err) or on_close
+    # fires
+    var _opened = False
+    var _ended = False
+
+    # The Client delivers on_open and on_close to these, which record the
+    # report in the message that sends it on. Only the native context holds
+    # them (see Client._init).
+    action def _report_open(ch: Channel, err: ?str) -> None:
+        # A restored Client answers a channel_create that was pending in the
+        # database with an error, after _resume has reported
+        if _ended:
+            return
+        _opened = err is None
+        _ended = err is not None
+        on_open(self, err)
+
+    action def _report_close(ch: Channel, reason: str) -> None:
+        _ended = True
+        on_close(self, reason)
 
     proc def _init() -> None:
-        client.channel_create(self, _on_open, _on_stdout, _on_stderr, _on_exit, _on_close, _on_write_progress)
+        client.channel_create(self, _report_open, _on_stdout, _on_stderr, _on_exit, _report_close, _on_write_progress)
 
     action def request_exec(cmd: str) -> None:
         """Request to execute a command"""
@@ -868,6 +957,18 @@ actor Channel(client: Client,
         if _channel_id is not None:
             _cleanup_native()
 
+    action def _resume() -> None:
+        if _ended:
+            return
+        _ended = True
+        if _opened:
+            on_close(self, "resume")
+        else:
+            on_open(self, "resume")
+
+    mut def __resume__() -> None:
+        NotImplemented
+
     def __startup__():
         _init()
 
@@ -887,9 +988,6 @@ actor RunCommand(client: Client,
 
     var out_buf = b""
     var err_buf = b""
-    var _out_done = False
-    var _err_done = False
-    var _exited = False
     var _exit_code = 0
     var _exit_signal: ?str = None
     var _error: ?str = None
@@ -915,37 +1013,28 @@ actor RunCommand(client: Client,
             return
         if data is not None:
             out_buf += data
-        else:
-            _out_done = True
-            _check_done(ch)
 
     def _on_stderr(ch: Channel, data: ?bytes):
         if _done:
             return
         if data is not None:
             err_buf += data
-        else:
-            _err_done = True
-            _check_done(ch)
 
     def _on_exit(ch: Channel, code: int, sig: ?str):
         if _done:
             return
-        _exited = True
         _exit_code = code
         _exit_signal = sig
-        _check_done(ch)
 
+    # The channel calls on_close last, after on_exit and the end of stdout
+    # and stderr, also when the server refuses the command. After a restore
+    # from the database, on_close comes alone.
     def _on_close(ch: Channel, reason: str):
         if _done:
             return
         if _error is None and reason != "closed":
             _error = reason
         _finish(ch)
-
-    def _check_done(ch: Channel):
-        if _out_done and _err_done and _exited and _error is None:
-            _finish(ch)
 
     var _channel = Channel(client, _on_open, _on_stdout, _on_stderr, _on_exit, _on_close)
 
@@ -1427,6 +1516,12 @@ actor Server(cap: net.TCPListenCap,
     host_keys are in-memory keys offered by key type; when omitted, one
     ephemeral key is generated from host_key_type/host_key_bits. transport
     contains the same shared negotiation and rekey settings used by Client.
+
+    on_close(reason) fires once after on_listen(None), when the server stops
+    listening. After a restore from the database the Server does not listen
+    again. If on_listen had not fired, it fires with "resume", and if the
+    Server had listened and on_close had not fired, on_close fires with
+    "resume".
     """
 
     var _server: ?cptr = None
@@ -1454,15 +1549,37 @@ actor Server(cap: net.TCPListenCap,
     var _max_sessions: int = max_sessions
     var _max_channels_per_session: int = max_channels_per_session
     var _max_write_buffer: int = max_write_buffer
-    var _on_listen: action(Server, ?str) -> None = on_listen
-    var _on_close: action(Server, str) -> None = on_close
+    # What _resume reports from after a restore from the database:
+    # _listening is set when on_listen(None) fires, _ended when
+    # on_listen(err) or on_close fires
+    var _listening = False
+    var _ended = False
+    # Set by __resume__: a Server restored from the database does not
+    # listen again
+    var _restored = False
 
     proc def _pin_affinity() -> None:
         NotImplemented
 
-    proc def _init() -> None:
-        """Initialize the SSH server"""
+    proc def _init(report_listen: action(Server, ?str) -> None,
+                   report_close: action(Server, str) -> None) -> None:
+        """Initialize the SSH server
+
+        The native context delivers on_listen and on_close to report_listen
+        and report_close, which only the context holds (see Client._init).
+        """
         NotImplemented
+
+    # The native context delivers on_listen and on_close to these, which
+    # record the report in the message that sends it on
+    action def _report_listen(s: Server, err: ?str) -> None:
+        _listening = err is None
+        _ended = err is not None
+        on_listen(self, err)
+
+    action def _report_close(s: Server, reason: str) -> None:
+        _ended = True
+        on_close(self, reason)
 
     action def close() -> None:
         """Close the SSH server"""
@@ -1494,9 +1611,22 @@ actor Server(cap: net.TCPListenCap,
     action def on_session_ready(session: ServerSession) -> None:
         on_session(session)
 
+    action def _resume() -> None:
+        if _ended:
+            return
+        _ended = True
+        if _listening:
+            on_close(self, "resume")
+        else:
+            on_listen(self, "resume")
+
+    mut def __resume__() -> None:
+        NotImplemented
+
     def __startup__():
-        _pin_affinity()
-        _init()
+        if not _restored:
+            _pin_affinity()
+            _init(_report_listen, _report_close)
 
 
 actor ServerSession(server: Server,
@@ -1514,6 +1644,11 @@ actor ServerSession(server: Server,
     Represents one client connection on the server. Created internally by
     Server; applications receive it via on_session and the auth/channel
     callbacks. All channel operations are delegated through this actor.
+
+    on_close(reason), the Server's on_session_close, fires once when a
+    session that on_session reports ends. After a restore from the database
+    such a session has lost its connection, and on_close fires with
+    "resume" if it had not fired.
     """
 
     var _session_id: ?cptr = None
@@ -1521,21 +1656,39 @@ actor ServerSession(server: Server,
     var _on_channel_open: action(ServerSession) -> None = on_channel_open
     var _on_exec: ?action(ServerSession, ServerChannel, str) -> None = on_exec
     var _on_subsystem: ?action(ServerSession, ServerChannel, str) -> None = on_subsystem
-    var _on_close: ?action(ServerSession, str) -> None = on_close
     var _on_shell: ?action(ServerSession, ServerChannel, ?PtyRequest) -> None = on_shell
+    # What _resume reports from after a restore from the database:
+    # _attached is set when the session sends server.on_session_ready,
+    # which gives on_session, and _ended when on_close fires
+    var _attached = False
+    var _ended = False
 
     proc def _pin_affinity() -> None:
         NotImplemented
 
-    proc def _attach(session_id: u64) -> None:
+    proc def _attach(session_id: u64, report_close: action(ServerSession, str) -> None) -> None:
+        """Attach to the native context of the pending session session_id
+
+        The context delivers on_close to report_close, which only the
+        context holds (see Client._init).
+        """
         NotImplemented
 
     proc def _drive_attached() -> None:
         NotImplemented
 
+    # The native context delivers on_close to this, which records it in the
+    # message that sends it on
+    action def _report_close(sess: ServerSession, reason: str) -> None:
+        _ended = True
+        cb = on_close
+        if cb is not None:
+            cb(self, reason)
+
     action def _attach_ready() -> None:
-        _attach(session_id)
+        _attach(session_id, _report_close)
         if _session_id is not None:
+            _attached = True
             server.on_session_ready(self)
             _drive_attached()
 
@@ -1595,6 +1748,17 @@ actor ServerSession(server: Server,
     action def channel_close(channel: ServerChannel) -> None:
         NotImplemented
 
+    action def _resume() -> None:
+        if not _attached or _ended:
+            return
+        _ended = True
+        cb = on_close
+        if cb is not None:
+            cb(self, "resume")
+
+    mut def __resume__() -> None:
+        NotImplemented
+
     def __startup__():
         _pin_affinity()
         after 0: _attach_ready()
@@ -1612,13 +1776,25 @@ actor ServerChannel(session: ServerSession,
     signals EOF. Use write/write_stderr to send data, send_exit_status to
     report a command result and close() to finish. on_window_change(cols,
     rows) delivers a new terminal size from the client of a shell.
+
+    on_close(reason) fires once when the channel ends. After a restore from
+    the database the channel is gone, and on_close fires with "resume" if
+    it had not fired.
     """
 
     var _channel_id: ?cptr = None
     var _on_data: action(ServerChannel, ?bytes) -> None = on_data
     var _on_stderr: action(ServerChannel, ?bytes) -> None = on_stderr
-    var _on_close: action(ServerChannel, str) -> None = on_close
     var _on_window_change: ?action(ServerChannel, int, int) -> None = on_window_change
+    # What _resume reports from after a restore from the database: set when
+    # on_close fires
+    var _ended = False
+
+    # The session delivers on_close to this, which records it in the message
+    # that sends it on. Only the native context holds it (see Client._init).
+    action def _report_close(ch: ServerChannel, reason: str) -> None:
+        _ended = True
+        on_close(self, reason)
 
     action def accept_request() -> None:
         """Accept the pending channel request"""
@@ -1626,7 +1802,7 @@ actor ServerChannel(session: ServerSession,
 
     action def accept_open() -> None:
         """Accept the pending channel open request"""
-        session.accept_channel_open(self, _on_data, _on_stderr, _on_close, _on_window_change)
+        session.accept_channel_open(self, _on_data, _on_stderr, _report_close, _on_window_change)
 
     action def reject_request(reason: str) -> None:
         """Reject the pending channel request"""
@@ -1658,3 +1834,12 @@ actor ServerChannel(session: ServerSession,
     action def __cleanup__() -> None:
         if _channel_id is not None:
             _cleanup_native()
+
+    action def _resume() -> None:
+        if _ended:
+            return
+        _ended = True
+        on_close(self, "resume")
+
+    mut def __resume__() -> None:
+        NotImplemented

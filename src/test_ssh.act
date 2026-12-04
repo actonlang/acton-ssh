@@ -138,8 +138,11 @@ def configured_transport() -> ssh.TransportConfig:
     )
 
 
-actor ExecTester(t: testing.EnvT):
-    """Client runs a command via RunCommand; server serves it via on_exec."""
+actor ExecTester(t: testing.EnvT, run: str="greet"):
+    """Client runs a command via RunCommand; server serves it via on_exec.
+
+    The server refuses the command "refuse".
+    """
     log = logging.Logger(t.log_handler)
 
     var done = False
@@ -209,6 +212,8 @@ actor ExecTester(t: testing.EnvT):
             ch.write_stderr(b"some diagnostics\n")
             ch.send_exit_status(0)
             ch.close()
+        elif cmd == "refuse":
+            ch.reject_request("refused")
         else:
             ch.accept_request()
             ch.write_stderr(b"unknown command\n")
@@ -223,13 +228,24 @@ actor ExecTester(t: testing.EnvT):
         if err is not None:
             finish_error("client connect error: " + str(err))
             return
-        ssh.RunCommand(c, "greet", on_run_exit, timeout=10.0)
+        ssh.RunCommand(c, run, on_run_exit, timeout=10.0)
 
     def on_client_close(c: ssh.Client, reason: str):
         client_closed = True
         maybe_finish()
 
     def on_run_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err_out: bytes, error: ?str):
+        if run == "refuse":
+            if error is None:
+                finish_error("refused command reported no error, exit code " + str(code))
+                return
+            run_ok = True
+            if client is not None:
+                client.close()
+            if server is not None:
+                server.close()
+            maybe_finish()
+            return
         if error is not None:
             finish_error("run error: " + error)
             return
@@ -282,6 +298,11 @@ actor ExecTester(t: testing.EnvT):
 def _test_exec(t: testing.EnvT):
     """Run a command over a loopback SSH connection and check its output."""
     ExecTester(t)
+
+
+def _test_exec_refused(t: testing.EnvT):
+    """A command that the server refuses gives RunCommand an error."""
+    ExecTester(t, "refuse")
 
 
 actor SubsystemTester(t: testing.EnvT):

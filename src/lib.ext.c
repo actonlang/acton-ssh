@@ -61,6 +61,15 @@
  *     no current actor (SSH_DELIVER), also when libssh raises them inside an
  *     actor method, so each is appended to its receiver's mailbox when libssh
  *     raises it, in libssh's order.
+ *   - on_connect, on_listen, on_open and the on_close callbacks go first to
+ *     an action of the actor that reports them (_report_connect and the
+ *     others in lib.act), which records the report in the actor's state and
+ *     sends it on in the same message, so that a restore from the database
+ *     finds what was reported (__resume__ at the end of this file). lib.act
+ *     passes these actions to _init, _attach, channel_create and
+ *     accept_channel_open, and only the context holds them: an actor that
+ *     kept one of its own actions in an attribute would always reach itself
+ *     (see the ?cptr notes below).
  *   - Memory model: two heaps with strict boundary rules.
  *       GC heap   - actors, ctx structs, B_bytes/B_str, uv handles/timers
  *                   (the handles in the rescanned kind, see Rule C).
@@ -105,12 +114,14 @@
  *     _session_id, _channel_id), which keeps the context alive as an object
  *     reference does. It is None, NULL in C, while the actor has no context:
  *     until the context is made, after finalize, and after a --db restore,
- *     which gives back a ?cptr as None. While the actor holds its context,
- *     it reaches itself through the context's actor pointer, and the
- *     collector neither runs the finalizer of an object that reaches
- *     itself nor frees that object. So the finalizer of the actor, which
- *     sends __cleanup__, runs only while the attribute is None, and
- *     __cleanup__ then finds no context to close.
+ *     which gives back a ?cptr as None. A restored actor never gets a
+ *     context again, and reports the restore once (__resume__ at the end of
+ *     this file). While the actor holds its context, it reaches itself
+ *     through the context's actor pointer, and the collector neither runs
+ *     the finalizer of an object that reaches itself nor frees that object.
+ *     So the finalizer of the actor, which sends __cleanup__, runs only
+ *     while the attribute is None, and __cleanup__ then finds no context to
+ *     close.
  *
  * Config & filesystem
  *   - libssh config processing is disabled. Private keys, host keys, and
@@ -2631,12 +2642,12 @@ $R sshQ_libQ_ClientD__pin_affinityG_local(sshQ_libQ_Client self, $Cont c$cont) {
     return $R_CONT(c$cont, B_None);
 }
 
-$R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont) {
+$R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont, $action report_connect, $action report_close) {
     ssh_configure_libssh_logging();
     ssh_client_ctx *c = acton_calloc(1, sizeof(ssh_client_ctx));
     c->actor = self;
-    c->on_connect = ($action2)self->_on_connect;
-    c->on_close = ($action2)self->_on_close;
+    c->on_connect = ($action2)report_connect;
+    c->on_close = ($action2)report_close;
     c->on_hostkey = ($action3)self->_on_hostkey;
     c->connect_timeout = self->_connect_timeout;
     c->auth_timeout = self->_auth_timeout;
@@ -4494,12 +4505,12 @@ $R sshQ_libQ_ServerD__pin_affinityG_local(sshQ_libQ_Server self, $Cont c$cont) {
     return $R_CONT(c$cont, B_None);
 }
 
-$R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont) {
+$R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action report_listen, $action report_close) {
     ssh_configure_libssh_logging();
     ssh_server_ctx *s = acton_calloc(1, sizeof(ssh_server_ctx));
     s->actor = self;
-    s->on_listen = ($action2)self->_on_listen;
-    s->on_close = ($action2)self->_on_close;
+    s->on_listen = ($action2)report_listen;
+    s->on_close = ($action2)report_close;
     s->state = SERVER_STATE_INIT;
     s->max_sessions = self->_max_sessions;
     s->max_channels_per_session = self->_max_channels_per_session;
@@ -4676,7 +4687,7 @@ $R sshQ_libQ_ServerSessionD__pin_affinityG_local(sshQ_libQ_ServerSession self, $
     return $R_CONT(c$cont, B_None);
 }
 
-$R sshQ_libQ_ServerSessionD__attachG_local(sshQ_libQ_ServerSession self, $Cont c$cont, uint64_t session_id) {
+$R sshQ_libQ_ServerSessionD__attachG_local(sshQ_libQ_ServerSession self, $Cont c$cont, uint64_t session_id, $action report_close) {
     ssh_server_ctx *server = server_from_actor(self->server);
     ssh_server_session_ctx *s = session_from_pending_token(server, session_id);
     if (s == NULL)
@@ -4699,7 +4710,7 @@ $R sshQ_libQ_ServerSessionD__attachG_local(sshQ_libQ_ServerSession self, $Cont c
     ACTON_STORE(s, s->on_exec, (self->_on_exec == NULL) ? NULL : ($action3)self->_on_exec);
     ACTON_STORE(s, s->on_subsystem, (self->_on_subsystem == NULL) ? NULL : ($action3)self->_on_subsystem);
     ACTON_STORE(s, s->on_shell, (self->_on_shell == NULL) ? NULL : ($action3)self->_on_shell);
-    ACTON_STORE(s, s->on_close, (self->_on_close == NULL) ? NULL : ($action2)self->_on_close);
+    ACTON_STORE(s, s->on_close, ($action2)report_close);
     s->auth_timeout = self->server->_auth_timeout;
     s->keepalive_interval = self->server->_keepalive_interval;
     s->keepalive_enabled = self->server->_keepalive_enabled ? 1 : 0;
@@ -4986,4 +4997,43 @@ $R sshQ_libQ_ServerChannelD__cleanup_nativeG_local(sshQ_libQ_ServerChannel self,
     ch->close_requested = 1;
     session_drive(s);
     return $R_CONT(c$cont, B_None);
+}
+
+// --- Restore from the database
+
+/* A restore from the database (acton --db) gives every ?cptr back as None,
+ * so a restored actor has no context, and it never gets one again. The RTS
+ * calls __resume__ of each restored actor before any restored message runs,
+ * with no actor current. An Acton mut method can neither read nor write the
+ * actor's state nor call an action, so __resume__ is written here: each
+ * sends its actor _resume(), which runs after the restored messages and
+ * reports the restore once, from what lib.act keeps of the reports in the
+ * actor's state. A Client or Server whose __startup__ is still pending in
+ * the database must not make a new context: _restored, set first, tells it
+ * so (a store of a bool, which needs no barrier). */
+B_NoneType sshQ_libQ_ClientD___resume__(sshQ_libQ_Client self) {
+    self->_restored = true;
+    self->$class->_resume(self);
+    return B_None;
+}
+
+B_NoneType sshQ_libQ_ChannelD___resume__(sshQ_libQ_Channel self) {
+    self->$class->_resume(self);
+    return B_None;
+}
+
+B_NoneType sshQ_libQ_ServerD___resume__(sshQ_libQ_Server self) {
+    self->_restored = true;
+    self->$class->_resume(self);
+    return B_None;
+}
+
+B_NoneType sshQ_libQ_ServerSessionD___resume__(sshQ_libQ_ServerSession self) {
+    self->$class->_resume(self);
+    return B_None;
+}
+
+B_NoneType sshQ_libQ_ServerChannelD___resume__(sshQ_libQ_ServerChannel self) {
+    self->$class->_resume(self);
+    return B_None;
 }
