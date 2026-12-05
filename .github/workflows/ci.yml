@@ -59,3 +59,17 @@ jobs:
                       | .mem_usage_delta_avg / (.perf_info.scale * 1048576)' perf.json)
           echo "ScpGet: $ratio GC bytes allocated per byte received"
           jq -e -n --argjson r "$ratio" '$r <= 1.1' > /dev/null
+      # An app that holds SSH connections, listeners, sessions and channels
+      # is killed and restored from a database (acton --db), twice. Its SSH
+      # actors report "resume" once, after the first restore. The database
+      # is three actondb processes on localhost. It is occasionally flaky,
+      # as in Acton's own test/Makefile, so the test gets three tries.
+      - name: "Restore an app from the database"
+        timeout-minutes: 10
+        run: |
+          acton build --db
+          for i in 1 2 3; do
+            ./out/bin/db_resume_check "$(command -v actondb)" ./out/bin/db_resume && exit 0
+            echo "attempt $i failed"
+          done
+          exit 1

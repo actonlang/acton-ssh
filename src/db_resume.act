@@ -1,0 +1,543 @@
+"""An app that db_resume_check restores from the database twice
+
+Built with acton build --db. db_resume_check runs it with one worker thread
+(--rts-wthreads 1) and kills it half a second after it prints READY. Then it
+starts the app again with the same database, which restores its actors,
+kills it half a second after it prints RESTORED OK, and starts it a third
+time, which restores them again. After the first restore no SSH actor has a
+connection, listener or channel. Each that has not given its last callback
+reports that once, through the next callback that its owner expects. The
+second restore gives no report.
+
+The first run makes, on 127.0.0.1:
+- Server S, for the users "u1", "u3" and "hold". It accepts the channels of
+  the sessions of "u1" and "u3", leaves those of "hold" opening, and leaves
+  the command "hold" waiting for an answer.
+- Client C1 ("u1") with the open Channel A and RunCommand R, whose command
+  "hold" waits. SA and RA are the ServerChannels of A and R.
+- Client C5 ("hold") with Channel B, which stays opening.
+- Client C3 ("u3") with Channel D, which opens and closes, and then C3
+  closes. SD is the ServerChannel of D.
+- Server S2, which listens and closes, and Client C4 to its port, which
+  fails to connect.
+- net.TCPListener L, which accepts and never answers, and Client C2 to it,
+  which waits for the server's SSH banner without a timeout.
+- SshPipeListener P and an SshPipe to it, connected on both ends.
+Once all of STEPS have reached main, main sends Blocker.hold(), which prints
+READY and holds the only worker thread until the process is killed. In the
+same message main makes Client C6, Channel E on C6 and Server S3, and
+accepts B's open with the ServerChannel SB. The worker thread is held before
+C6, E and S3 run their first message and before SB accepts B's open, so the
+database holds those messages at the kill. An SSH actor sends a report on in
+the message that records it in its state, so the database also holds what
+each actor has reported.
+
+The first restore expects each report of EXPECTED once and no other
+callback. It calls the restored actors, which gives no callback, and opens
+Channel N on the restored C1, which fails with "Client not initialized".
+The second restore expects no report. Each restore prints RESTORED OK once
+it has all reports and five ticks of 0.2 s have passed without another, and
+RESTORED FAIL and what is wrong at any other callback. L reports a restore
+too, as net does, which this test does not count.
+"""
+
+import net
+import lib as ssh
+import pipe as sshpipe
+
+PASSWORD = "secret"
+
+STEPS = [
+    "A on_open",
+    "B open request",
+    "C3 on_close closed",
+    "C4 on_connect failed",
+    "D on_close closed",
+    "D on_exit",
+    "D on_stderr",
+    "D on_stdout",
+    "L accept",
+    "RA exec hold",
+    "S on_session",
+    "S on_session",
+    "S on_session",
+    "S2 on_close closed",
+    "SD on_close closed",
+    "SD on_data",
+    "SD on_stderr",
+    "SshListenPipe connected",
+    "SshPipe connected",
+    "sess3 on_session_close",
+]
+
+EXPECTED = [
+    "A on_close resume",
+    "B on_open resume",
+    "C1 on_close resume",
+    "C2 on_connect OSError resume",
+    "C5 on_close resume",
+    "C6 on_connect OSError resume",
+    "E on_open resume",
+    "N on_open Client not initialized",
+    "P on_listen OSError resume",
+    "R on_exit resume",
+    "RA on_close resume",
+    "S on_close resume",
+    "S3 on_listen resume",
+    "SA on_close resume",
+    "SB on_close resume",
+    "SshListenPipe read_cb OSError resume",
+    "SshPipe read_cb OSError resume",
+    "sess1 on_session_close resume",
+    "sess5 on_session_close resume",
+]
+
+
+def process_id() -> int:
+    """The id of this process"""
+    NotImplemented
+
+
+def block_ready(pid: int) -> None:
+    """In the process pid, print READY and hold the calling worker thread
+    until the process is killed. In any other process, return at once."""
+    NotImplemented
+
+
+actor Blocker(pid: int):
+    action def hold() -> None:
+        block_ready(pid)
+
+
+def _count(xs: list[str], x: str) -> int:
+    n = 0
+    for y in xs:
+        if y == x:
+            n += 1
+    return n
+
+
+def _err_text(e: Exception) -> str:
+    """The class of e and "resume", or its text when it does not name it"""
+    kind = "Exception"
+    if isinstance(e, ssh.SshError):
+        kind = "SshError"
+    elif isinstance(e, OSError):
+        kind = "OSError"
+    text = str(e)
+    if text.find("resume") >= 0:
+        return kind + " resume"
+    return kind + " " + text
+
+
+def _opt_text(s: ?str) -> str:
+    if s is not None:
+        return s
+    return "None"
+
+
+actor main(env: Env):
+    connect_cap = net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap)))
+    listen_cap = net.TCPListenCap(net.TCPCap(net.NetCap(env.cap)))
+
+    var steps: list[str] = []
+    var ready = False
+    # The process that ran main last, and the number of restores before it
+    var pid = process_id()
+    var restores = 0
+    blocker = Blocker(process_id())
+    var reports: list[str] = []
+    var quiet = 0
+    var done = False
+    var s2_port: u16 = 0
+    var clients: list[(name: str, client: ssh.Client)] = []
+    var channels: list[(name: str, channel: ssh.Channel)] = []
+    var schannels: list[(name: str, channel: ssh.ServerChannel)] = []
+    var sessions: list[(name: str, session: ssh.ServerSession)] = []
+    var servers: list[(name: str, server: ssh.Server)] = []
+    var runs: list[ssh.RunCommand] = []
+    var listener: ?net.TCPListener = None
+    var connection: ?net.TCPListenConnection = None
+    var pipe_listener: ?sshpipe.SshPipeListener = None
+    var client_pipe: ?sshpipe.SshPipe = None
+    var listen_pipe: ?sshpipe.SshListenPipe = None
+
+    def _fail(msg: str):
+        if not done:
+            done = True
+            print("RESTORED FAIL " + msg)
+
+    def _sync():
+        """Count a restore when the process id has changed"""
+        p = process_id()
+        if p != pid:
+            pid = p
+            restores += 1
+            reports = []
+            quiet = 0
+            done = False
+
+    def _expected() -> list[str]:
+        return EXPECTED if restores == 1 else []
+
+    def _step(what: str):
+        """A step of the first run, or a callback after READY"""
+        if ready:
+            _report(what)
+            return
+        steps.append(what)
+        if _count(steps, what) > _count(STEPS, what):
+            _fail("first run: " + what)
+        elif sorted(steps) == sorted(STEPS):
+            ready = True
+            _hold()
+
+    def _hold():
+        """End the first run
+
+        hold() goes out first, so that the only worker thread runs it before
+        the first messages of the actors made here (see the module docstring).
+        """
+        blocker.hold()
+        c6 = _client("C6", "u1", s2_port, 10.0)
+        _channel("E", c6)
+        s3 = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_listen, on_server_close,
+                        on_session, on_auth, on_channel_open)
+        servers.append((name="S3", server=s3))
+        for item in sessions:
+            if item.name == "sess5":
+                _accept("SB", item.session)
+
+    def _report(what: str):
+        """A callback after READY, which only a restore gives"""
+        _sync()
+        print("REPORT " + what)
+        reports.append(what)
+        if _count(reports, what) > _count(_expected(), what):
+            _fail("report not expected: " + what)
+
+    def _late(what: str):
+        """A callback that only a restore gives"""
+        if ready:
+            _report(what)
+        else:
+            _fail("first run: " + what)
+
+    def tick():
+        _sync()
+        if restores > 0 and not done and sorted(reports) == sorted(_expected()):
+            quiet += 1
+            if quiet >= 5:
+                done = True
+                print("RESTORED OK, " + str(len(reports)) + " reports")
+        after 0.2: tick()
+
+    def _client_name(c: ssh.Client) -> str:
+        for item in clients:
+            if item.client is c:
+                return item.name
+        return "a Client"
+
+    def _channel_name(ch: ssh.Channel) -> str:
+        for item in channels:
+            if item.channel is ch:
+                return item.name
+        return "a Channel"
+
+    def _schannel_name(ch: ssh.ServerChannel) -> str:
+        for item in schannels:
+            if item.channel is ch:
+                return item.name
+        return "a ServerChannel"
+
+    def _session_name(sess: ssh.ServerSession) -> str:
+        for item in sessions:
+            if item.session is sess:
+                return item.name
+        return "a ServerSession"
+
+    def _server_name(srv: ssh.Server) -> str:
+        for item in servers:
+            if item.server is srv:
+                return item.name
+        return "a Server"
+
+    def _client(name: str, user: str, port: u16, connect_timeout: float) -> ssh.Client:
+        c = ssh.Client(connect_cap, "127.0.0.1", user, on_connect, on_close, on_hostkey,
+                       password=PASSWORD, port=port, connect_timeout=connect_timeout)
+        clients.append((name=name, client=c))
+        return c
+
+    def _channel(name: str, c: ssh.Client):
+        ch = ssh.Channel(c, on_open, on_stdout, on_stderr, on_exit, on_channel_close)
+        channels.append((name=name, channel=ch))
+
+    def _accept(name: str, sess: ssh.ServerSession):
+        """Accept the pending channel open of sess with a new ServerChannel"""
+        ch = ssh.ServerChannel(sess, on_server_data, on_server_stderr, on_server_channel_close)
+        schannels.append((name=name, channel=ch))
+        sess.accept_channel(ch)
+
+    # Client
+
+    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+        if ready:
+            _report(_client_name(c) + " on_hostkey")
+            return
+        c.accept_hostkey()
+
+    def on_connect(c: ssh.Client, err: ?Exception):
+        name = _client_name(c)
+        if err is not None:
+            if name == "C4" and not ready:
+                _step("C4 on_connect failed")
+            else:
+                _late(name + " on_connect " + _err_text(err))
+            return
+        if ready:
+            _report(name + " on_connect None")
+        elif name == "C1":
+            _channel("A", c)
+        elif name == "C3":
+            _channel("D", c)
+        elif name == "C5":
+            _channel("B", c)
+        else:
+            _fail("first run: " + name + " connected")
+
+    def on_close(c: ssh.Client, reason: str):
+        name = _client_name(c)
+        if name == "C3" and not ready:
+            _step("C3 on_close " + reason)
+            return
+        _late(name + " on_close " + reason)
+        if ready and name == "C1":
+            # Does nothing, but a new Channel gets an error at once
+            c.close()
+            _channel("N", c)
+
+    # Channel
+
+    def on_open(ch: ssh.Channel, err: ?str):
+        name = _channel_name(ch)
+        if err is not None or ready:
+            _late(name + " on_open " + _opt_text(err))
+        elif name == "A":
+            _step("A on_open")
+            for item in clients:
+                if item.name == "C1":
+                    runs.append(ssh.RunCommand(item.client, "hold", on_run_exit))
+        elif name == "D":
+            ch.close()
+        else:
+            _fail("first run: " + name + " opened")
+
+    def on_stdout(ch: ssh.Channel, data: ?bytes):
+        _step(_channel_name(ch) + " on_stdout")
+
+    def on_stderr(ch: ssh.Channel, data: ?bytes):
+        _step(_channel_name(ch) + " on_stderr")
+
+    def on_exit(ch: ssh.Channel, code: int, sig: ?str):
+        _step(_channel_name(ch) + " on_exit")
+
+    def on_channel_close(ch: ssh.Channel, reason: str):
+        name = _channel_name(ch)
+        if name == "D" and not ready:
+            for item in clients:
+                if item.name == "C3":
+                    item.client.close()
+        _step(name + " on_close " + reason)
+        if ready and name == "A":
+            # Do nothing
+            ch.write(b"x")
+            ch.close()
+
+    def on_run_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
+        _late("R on_exit " + _opt_text(error))
+
+    # Server
+
+    def on_listen(srv: ssh.Server, err: ?str):
+        if err is not None or ready:
+            _late(_server_name(srv) + " on_listen " + _opt_text(err))
+            return
+        port = await async srv.bound_port()
+        _client("C1", "u1", port, 10.0)
+        _client("C3", "u3", port, 10.0)
+        _client("C5", "hold", port, 10.0)
+
+    def on_server_close(srv: ssh.Server, reason: str):
+        _late(_server_name(srv) + " on_close " + reason)
+        if ready:
+            # Does nothing
+            srv.close()
+
+    def on_session(sess: ssh.ServerSession):
+        _step("S on_session")
+
+    def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+        if ready:
+            _report("on_auth " + req.user)
+            return
+        name = ""
+        if req.user == "u1":
+            name = "sess1"
+        elif req.user == "u3":
+            name = "sess3"
+        elif req.user == "hold":
+            name = "sess5"
+        if name == "" or req.password != PASSWORD:
+            sess.reject_auth("unknown user")
+            _fail("first run: on_auth " + req.user)
+            return
+        sessions.append((name=name, session=sess))
+        sess.accept_auth()
+
+    def on_channel_open(sess: ssh.ServerSession):
+        name = _session_name(sess)
+        if ready:
+            _report(name + " on_channel_open")
+        elif name == "sess5":
+            # Not answered, so B stays opening
+            _step("B open request")
+        elif name == "sess1":
+            # A opens before R (see on_open)
+            known = [item.name for item in schannels]
+            _accept("RA" if "SA" in known else "SA", sess)
+        elif name == "sess3":
+            _accept("SD", sess)
+        else:
+            _fail("first run: " + name + " on_channel_open")
+
+    def on_exec(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
+        # Not answered, so R waits for its command
+        _step(_schannel_name(ch) + " exec " + cmd)
+
+    def on_session_close(sess: ssh.ServerSession, reason: str):
+        name = _session_name(sess)
+        if name == "sess3" and not ready:
+            # The reason is the server's view of the client closing
+            _step("sess3 on_session_close")
+            return
+        _late(name + " on_session_close " + reason)
+        if ready and name == "sess1":
+            # Does nothing
+            sess.close()
+
+    def on_server_data(ch: ssh.ServerChannel, data: ?bytes):
+        _step(_schannel_name(ch) + " on_data")
+
+    def on_server_stderr(ch: ssh.ServerChannel, data: ?bytes):
+        _step(_schannel_name(ch) + " on_stderr")
+
+    def on_server_channel_close(ch: ssh.ServerChannel, reason: str):
+        name = _schannel_name(ch)
+        _step(name + " on_close " + reason)
+        if ready and name == "SA":
+            # Do nothing
+            ch.write(b"x")
+            ch.close()
+
+    # S2, closed before C4 connects to its port
+
+    def on_s2_listen(srv: ssh.Server, err: ?str):
+        if err is not None or ready:
+            _late("S2 on_listen " + _opt_text(err))
+            return
+        s2_port = await async srv.bound_port()
+        srv.close()
+
+    def on_s2_close(srv: ssh.Server, reason: str):
+        if ready:
+            _report("S2 on_close " + reason)
+            return
+        _step("S2 on_close " + reason)
+        _client("C4", "u1", s2_port, 10.0)
+
+    # L, which never sends C2 the server's banner
+
+    def on_tcp_listen(l: net.TCPListener, err: ?str):
+        if ready:
+            # net's report of the restore
+            return
+        if err is not None:
+            _fail("first run: L on_listen " + err)
+            return
+        ep = await async l.endpoint()
+        # Waits for the banner as long as it lives
+        _client("C2", "u1", u16(ep.port), 0.0)
+
+    def on_tcp_accept(c: net.TCPListenConnection):
+        if ready:
+            _report("L on_accept")
+            return
+        connection = c
+        c.cb_install(on_tcp_receive, on_tcp_error)
+        # The connection has installed the callbacks once it answers
+        await async c.endpoints()
+        _step("L accept")
+
+    def on_tcp_receive(c: net.TCPListenConnection, data: bytes):
+        # C2's banner
+        pass
+
+    def on_tcp_error(c: net.TCPListenConnection, error: str):
+        # After READY only net's report of the restore comes here
+        if not ready:
+            _fail("first run: L connection on_error " + error)
+
+    # P and the pipes
+
+    def pipe_auth(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
+        respond(password == PASSWORD)
+
+    def on_pipe_listen(l: sshpipe.SshPipeListener, err: ?Exception):
+        if err is not None:
+            _late("P on_listen " + _err_text(err))
+            return
+        if ready:
+            _report("P on_listen None")
+            return
+        port = await async l.bound_port()
+        p = sshpipe.SshPipe(connect_cap, "127.0.0.1", int(port), "u1",
+                            password=PASSWORD, subsystem="test",
+                            host_key_check=sshpipe.HOST_KEY_CHECK_NONE)
+        client_pipe = p
+        p.read_cb(on_client_pipe)
+
+    def on_pipe_accept(l: sshpipe.SshPipeListener, p: sshpipe.SshListenPipe):
+        if ready:
+            _report("P on_accept")
+            return
+        listen_pipe = p
+        p.read_cb(on_listen_pipe)
+
+    def on_client_pipe(err: ?Exception, data: ?bytes):
+        if err is not None:
+            _late("SshPipe read_cb " + _err_text(err))
+        elif data is None:
+            _step("SshPipe connected")
+        else:
+            _late("SshPipe data")
+
+    def on_listen_pipe(err: ?Exception, data: ?bytes):
+        if err is not None:
+            _late("SshListenPipe read_cb " + _err_text(err))
+        elif data is None:
+            _step("SshListenPipe connected")
+        else:
+            _late("SshListenPipe data")
+
+    proc def __startup__():
+        s = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_listen, on_server_close,
+                       on_session, on_auth, on_channel_open, on_exec=on_exec,
+                       on_session_close=on_session_close)
+        servers.append((name="S", server=s))
+        s2 = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_s2_listen, on_s2_close,
+                        on_session, on_auth, on_channel_open)
+        servers.append((name="S2", server=s2))
+        listener = net.TCPListener(listen_cap, "127.0.0.1", 0, on_tcp_listen, on_tcp_accept)
+        pipe_listener = sshpipe.SshPipeListener(listen_cap, "127.0.0.1", 0, on_pipe_listen,
+                                                on_pipe_accept, pipe_auth, subsystem="test")
+        after 0.2: tick()
