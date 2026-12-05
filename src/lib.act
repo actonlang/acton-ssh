@@ -75,6 +75,7 @@ Notes:
 """
 
 import net
+import testing
 
 
 class SshError(Exception):
@@ -984,10 +985,50 @@ def _scp_text(data: bytes) -> str:
         return repr(data)
 
 
+# The characters that a POSIX shell takes literally in a word.
+_SCP_BARE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-:/+@%,="
+
+
+def _scp_bare(path: str) -> bool:
+    if path == "":
+        return False
+    for c in path:
+        if c not in _SCP_BARE:
+            return False
+    return True
+
+
 def _scp_quote(path: str) -> str:
-    """path as one word for a POSIX shell, never read as an option."""
+    """path as one word for a POSIX shell, never read as an option.
+
+    A path of only letters, digits and ._-:/+@%,= has no quotes, because
+    some SCP servers do not remove them. Other paths are in single quotes.
+    """
     p = "./" + path if path.startswith("-") else path
-    return "'" + p.replace("'", "'\\''") + "'"
+    return p if _scp_bare(p) else "'" + p.replace("'", "'\\''") + "'"
+
+
+def _test_scp_quote():
+    """A path of only letters, digits and ._-:/+@%,= has no quotes, other
+    paths are in single quotes, and a leading - gets ./ before it"""
+    cases = [
+        ("bootflash:c1100-universalk9.17.15.06.SPA.bin", "bootflash:c1100-universalk9.17.15.06.SPA.bin"),
+        ("/var/tmp/upload_1/f.bin", "/var/tmp/upload_1/f.bin"),
+        ("a+b@c%d,e=f", "a+b@c%d,e=f"),
+        ("-f", "./-f"),
+        ("", "''"),
+        ("up load/f", "'up load/f'"),
+        ("it's", "'it'\\''s'"),
+        ("~/f", "'~/f'"),
+        ("$HOME/f", "'$HOME/f'"),
+        ("f*", "'f*'"),
+        ("a;b", "'a;b'"),
+        ("a\nb", "'a\nb'"),
+        ("café", "'café'"),
+        ("-x y", "'./-x y'"),
+    ]
+    for path, want in cases:
+        testing.assertEqual(_scp_quote(path), want, "path " + repr(path))
 
 
 def _scp_basename(path: str) -> str:
@@ -1119,9 +1160,11 @@ actor ScpPut(client: Client,
     of remote_path and is only used when remote_path is an existing
     directory, which then receives the file under that name.
 
-    remote_path is quoted for a POSIX shell and taken literally: ~ is not
-    expanded, and a relative path is relative to the remote user's home
-    directory. The server needs an scp program.
+    remote_path goes to the remote shell as one word and is taken
+    literally: ~ is not expanded, and a relative path is relative to the
+    remote user's home directory. It has quotes only when it has a character
+    other than letters, digits and ._-:/+@%,=. The server needs an scp
+    program.
 
     data is queued on the channel in one piece, so it must fit in the
     client's max_write_buffer (8 MiB by default, 0 for no limit). If timeout
@@ -1249,9 +1292,9 @@ actor ScpGet(client: Client,
     and the remote scp has exited without an error. After an error, the
     chunks delivered are a prefix of the file.
 
-    remote_path must name a regular file and is quoted as for ScpPut. If
-    timeout is given, the download fails with error "timeout" after that
-    many seconds.
+    remote_path must name a regular file and goes to the shell as for
+    ScpPut. If timeout is given, the download fails with error "timeout"
+    after that many seconds.
     """
 
     # "header": waiting for the file's header, "data": for its contents,
