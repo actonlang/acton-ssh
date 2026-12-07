@@ -324,9 +324,21 @@ actor _SshClientPipeEndpoint(connect_cap: net.TCPConnectCap,
 class SshListenPipe(Pipe):
     """An accepted SSH server channel as a Pipe."""
     _endpoint: _SshServerPipeEndpoint
+    _user: str
+    _session_endpoints: (local_address: str, local_port: int, remote_address: str, remote_port: int)
 
-    def __init__(self, endpoint: _SshServerPipeEndpoint):
+    def __init__(self, endpoint: _SshServerPipeEndpoint, user: str, session_endpoints: (local_address: str, local_port: int, remote_address: str, remote_port: int)):
         self._endpoint = endpoint
+        self._user = user
+        self._session_endpoints = session_endpoints
+
+    def user(self) -> str:
+        """The user that auth_check accepted for the SSH session"""
+        return self._user
+
+    def endpoints(self) -> (local_address: str, local_port: int, remote_address: str, remote_port: int):
+        """Local and remote address and port of the SSH session"""
+        return self._session_endpoints
 
     proc def write(self, data: bytes):
         self._endpoint.write(data)
@@ -521,9 +533,11 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
             return
         ep = _endpoint_for(ch)
         if ep is not None:
+            user = sess.user()
+            session_endpoints = sess.endpoints()
             ch.accept_request()
             ep.mark_connected()
-            await async on_accept(self, SshListenPipe(ep))
+            await async on_accept(self, SshListenPipe(ep, user, session_endpoints))
         else:
             ch.reject_request("internal error: unknown channel")
 

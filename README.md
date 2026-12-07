@@ -280,6 +280,8 @@ the server generates an ephemeral in-memory key using `host_key_type` and
   optional in-memory OpenSSH certificate.
 - **`ServerSession`** — `accept_auth()`, `reject_auth(reason)`,
   `accept_channel(ServerChannel)`, `reject_channel(reason)`, `close()`.
+  `user()` is the user of the request that `accept_auth()` accepted, and
+  `endpoints()` the local and remote address and port.
 - **`ServerChannel(session, on_data, on_stderr, on_close, on_window_change?)`** —
   `accept_request()`, `reject_request(reason)`, `write(data)`,
   `write_stderr(data)`, `send_eof()`, `send_exit_status(status)`, `close()`.

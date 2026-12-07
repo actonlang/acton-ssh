@@ -1719,6 +1719,107 @@ def _test_pubkey_auth(t: testing.EnvT):
     PubkeyAuthTester(t)
 
 
+actor SessionUserTester(t: testing.EnvT):
+    var done = False
+    var server: ?ssh.Server = None
+    var client: ?ssh.Client = None
+    var session: ?ssh.ServerSession = None
+    var port = 0
+    var auth_remote = ""
+
+    def finish(err: ?str):
+        if done:
+            return
+        done = True
+        c = client
+        if c is not None:
+            c.close()
+        s = server
+        if s is not None:
+            s.close()
+        if err is not None:
+            t.failure(ValueError(err))
+        else:
+            t.success()
+
+    def on_timeout():
+        finish("timeout waiting for session user test")
+
+    def on_listen(s: ssh.Server, err: ?str):
+        if err is not None:
+            finish("server listen error: " + err)
+            return
+        port = int(await async s.bound_port())
+        client = ssh.Client(
+            net.TCPConnectCap(net.TCPCap(net.NetCap(t.env.cap))),
+            "127.0.0.1",
+            TEST_USER,
+            on_connect,
+            on_client_close,
+            on_hostkey,
+            password=TEST_PASS,
+            port=u16(port),
+        )
+
+    def on_server_close(s: ssh.Server, reason: str):
+        pass
+
+    def on_session(sess: ssh.ServerSession):
+        pass
+
+    def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+        session = sess
+        auth_remote = "{req.remote_address} port {req.remote_port}"
+        sess.accept_auth()
+
+    def on_channel_open(sess: ssh.ServerSession):
+        sess.reject_channel("no channels")
+
+    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+        c.accept_hostkey()
+
+    def on_connect(c: ssh.Client, err: ?Exception):
+        if err is not None:
+            finish("client connect error: {err}")
+            return
+        sess = session
+        if sess is not None:
+            u = sess.user()
+            ep = sess.endpoints()
+            remote = "{ep.remote_address} port {ep.remote_port}"
+            if u != TEST_USER:
+                finish("user() is {u}, want {TEST_USER}")
+            elif remote != auth_remote:
+                finish("endpoints() has remote {remote}, AuthRequest has {auth_remote}")
+            elif ep.local_address != "127.0.0.1" or ep.local_port != port:
+                finish("endpoints() has local {ep.local_address} port {ep.local_port}, server is on 127.0.0.1 port {port}")
+            else:
+                finish(None)
+
+    def on_client_close(c: ssh.Client, reason: str):
+        pass
+
+    def __startup__():
+        server = ssh.Server(
+            net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))),
+            "127.0.0.1",
+            u16(0),
+            on_listen,
+            on_server_close,
+            on_session,
+            on_auth,
+            on_channel_open,
+        )
+        after 10.0: on_timeout()
+
+
+def _test_session_user(t: testing.EnvT):
+    """After login, ServerSession.user() is the user that logged in, and
+    endpoints() has the server's address and port and the client's that
+    AuthRequest gives."""
+    SessionUserTester(t)
+
+
 actor WriteBufferLimitTester(t: testing.EnvT):
     """A channel write that would exceed max_write_buffer fails the channel.
 

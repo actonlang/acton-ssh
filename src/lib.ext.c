@@ -93,8 +93,9 @@
  *       into the uv handles without a barrier, inside its calls and inside
  *       uv_run, so every uv handle comes from acton_malloc_rescanned(): every
  *       collection rescans that memory. Our own code stores a GC pointer into
- *       GC memory (a ctx struct, a write chunk, or the ?cptr field of an actor
- *       that holds a ctx) with ACTON_STORE. These stores need no barrier: a
+ *       GC memory (a ctx struct, a write chunk, or a field of an actor, such
+ *       as the ?cptr field that holds a ctx or ServerSession._user) with
+ *       ACTON_STORE. These stores need no barrier: a
  *       store into an object that the same function allocated and still
  *       holds in a local variable, a store of NULL, an integer or a libssh
  *       pointer (libc memory), and a store into a uv handle. libssh does not
@@ -4212,6 +4213,18 @@ static void server_accept(ssh_server_ctx *s) {
             continue;
         }
 
+        struct sockaddr_storage local;
+        socklen_t local_len = sizeof(local);
+        char local_address[SSH_ADDRSTRLEN] = {0};
+        int local_port = 0;
+        if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0 ||
+            sockaddr_address_port((struct sockaddr *)&local, local_address,
+                                  sizeof(local_address), &local_port) != 0) {
+            log_warn("SSH accept: failed to read the local address");
+            close(fd);
+            continue;
+        }
+
         ssh_session session = ssh_new();
         if (session == NULL) {
             log_warn("SSH accept: failed to create SSH session");
@@ -4262,6 +4275,8 @@ static void server_accept(ssh_server_ctx *s) {
 
         if (act) {
             act->$class->on_session_pending(act, sess->pending_id,
+                                            actStrFromCStringCopy(local_address),
+                                            local_port,
                                             actStrFromCStringCopy(remote_address),
                                             remote_port);
         }
@@ -4735,11 +4750,14 @@ $R sshQ_libQ_ServerSessionD_accept_authG_local(sshQ_libQ_ServerSession self, $Co
     if (s == NULL || s->pending_auth == NULL)
         return $R_CONT(c$cont, B_None);
 
+    const char *user = ssh_message_auth_user(s->pending_auth);
+    B_str user_str = actStrFromCStringCopy(user ? user : "");
     int rc = ssh_message_auth_reply_success(s->pending_auth, 0);
     ssh_message_free(s->pending_auth);
     s->pending_auth = NULL;
     if (session_check_reply_rc(s, rc, "SSH auth accept failed") != 0)
         return $R_CONT(c$cont, B_None);
+    ACTON_STORE(self, self->_user, user_str);
     s->state = SESSION_STATE_READY;
     stop_timer(&s->auth_timer, session_timer_close_cb);
     session_start_keepalive(s);

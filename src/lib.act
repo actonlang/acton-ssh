@@ -1639,9 +1639,11 @@ actor Server(cap: net.TCPListenCap,
         if _server is not None:
             _cleanup_native()
 
-    action def on_session_pending(session_id: u64, remote_address: str, remote_port: int) -> None:
+    action def on_session_pending(session_id: u64, local_address: str, local_port: int, remote_address: str, remote_port: int) -> None:
         ServerSession(self,
                       session_id,
+                      local_address,
+                      local_port,
                       remote_address,
                       remote_port,
                       on_auth,
@@ -1674,6 +1676,8 @@ actor Server(cap: net.TCPListenCap,
 
 actor ServerSession(server: Server,
                     session_id: u64,
+                    local_address: str,
+                    local_port: int,
                     remote_address: str,
                     remote_port: int,
                     on_auth: action(ServerSession, AuthRequest) -> None,
@@ -1705,6 +1709,8 @@ actor ServerSession(server: Server,
     # which gives on_session, and _ended when on_close fires
     var _attached = False
     var _ended = False
+    # Set by accept_auth
+    var _user: ?str = None
 
     proc def _pin_affinity() -> None:
         NotImplemented
@@ -1736,12 +1742,26 @@ actor ServerSession(server: Server,
             _drive_attached()
 
     action def accept_auth() -> None:
-        """Accept the pending authentication request"""
+        """Accept the pending authentication request
+
+        The user of the request becomes the session's user().
+        """
         NotImplemented
 
     action def reject_auth(reason: str) -> None:
         """Reject the pending authentication request"""
         NotImplemented
+
+    action def user() -> str:
+        """The user of the authentication request that accept_auth() accepted"""
+        u = _user
+        if u is not None:
+            return u
+        raise ValueError("SSH session is not authenticated")
+
+    action def endpoints() -> (local_address: str, local_port: int, remote_address: str, remote_port: int):
+        """Local and remote address and port of the connection"""
+        return (local_address=local_address, local_port=local_port, remote_address=remote_address, remote_port=remote_port)
 
     action def accept_channel(channel: ServerChannel) -> None:
         """Accept the pending channel open request"""
