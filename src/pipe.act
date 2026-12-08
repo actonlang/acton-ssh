@@ -442,6 +442,9 @@ actor SshPipeListener(listen_cap: net.TCPListenCap,
                       log_handler: ?logging.Handler=None):
     """Accept SSH connections and deliver subsystem channels as Pipes.
 
+    Listens on address and port, as ssh.Server does on host and port, where
+    address "" is any address.
+
     auth_check(user, password, pubkey, remote_address, remote_port, respond)
     decides authentication: password holds the client's password for
     "password" attempts, pubkey holds the client's public key as an

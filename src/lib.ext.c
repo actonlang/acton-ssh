@@ -4520,6 +4520,37 @@ $R sshQ_libQ_ServerD__pin_affinityG_local(sshQ_libQ_Server self, $Cont c$cont) {
     return $R_CONT(c$cont, B_None);
 }
 
+/* Opens a TCP socket that listens on any address, "": on ::, where it takes
+ * IPv4 too, or on 0.0.0.0 on a host without IPv6. SO_REUSEADDR and the
+ * backlog are those that libssh uses when it binds a host itself. Returns the
+ * socket, or -1 with errno set. */
+static int listen_any_address(int port) {
+    struct sockaddr_storage addr;
+    socklen_t addr_len = sizeof(struct sockaddr_in6);
+    uv_ip6_addr("::", port, (struct sockaddr_in6 *)&addr);
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0 && errno == EAFNOSUPPORT) {
+        addr_len = sizeof(struct sockaddr_in);
+        uv_ip4_addr("0.0.0.0", port, (struct sockaddr_in *)&addr);
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+    }
+    if (fd < 0)
+        return -1;
+    int off = 0;
+    int on = 1;
+    if ((addr.ss_family == AF_INET6
+         && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) != 0)
+        || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0
+        || bind(fd, (struct sockaddr *)&addr, addr_len) != 0
+        || listen(fd, 10) != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
 $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action report_listen, $action report_close) {
     ssh_configure_libssh_logging();
     ssh_server_ctx *s = acton_calloc(1, sizeof(ssh_server_ctx));
@@ -4621,6 +4652,17 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action r
     }
 
     ssh_bind_set_blocking(s->bind, 0);
+
+    if (host[0] == '\0') {
+        int fd = listen_any_address(port);
+        if (fd < 0) {
+            char errmsg[256] = {0};
+            snprintf(errmsg, sizeof(errmsg), "SSH listen failed: %s", strerror(errno));
+            server_fail(s, errmsg);
+            return $R_CONT(c$cont, B_None);
+        }
+        ssh_bind_set_fd(s->bind, fd);
+    }
 
     rc = ssh_bind_listen(s->bind);
     if (rc != SSH_OK) {

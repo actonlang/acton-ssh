@@ -1545,6 +1545,8 @@ actor Server(cap: net.TCPListenCap,
 
     Listens on host:port. Use port=0 to bind a kernel-assigned ephemeral
     port; query the actual port with bound_port() once on_listen has fired.
+    host "" is any address: the server binds "::", or "0.0.0.0" on a host
+    without IPv6.
     For each incoming connection a ServerSession actor is created; on_session
     fires when it is ready. Authentication requests are delivered via
     on_auth(session, AuthRequest); respond with session.accept_auth() or
