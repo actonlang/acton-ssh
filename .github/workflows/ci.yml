@@ -73,3 +73,22 @@ jobs:
             echo "attempt $i failed"
           done
           exit 1
+      # A client connects from a process that has no HOME and whose uid has
+      # no passwd entry, as in a container started with docker run -u <uid>.
+      # The binaries go to /tmp, which that uid can read.
+      - name: "Connect from a user with no home directory"
+        timeout-minutes: 5
+        run: |
+          acton build --fast
+          cp out/bin/example_server out/bin/example_client /tmp/
+          if getent passwd 4242; then echo "uid 4242 has a passwd entry"; exit 1; fi
+          /tmp/example_server 2299 demo demo > /tmp/server.log 2>&1 &
+          for i in $(seq 50); do grep -q listening /tmp/server.log && break; sleep 0.1; done
+          if ! grep -q listening /tmp/server.log; then
+            echo "The server is not listening. Its output:"; cat /tmp/server.log; exit 1
+          fi
+          if ! sudo setpriv --reuid=4242 --regid=4242 --clear-groups \
+              env -i /tmp/example_client 127.0.0.1 demo hello 2299 demo; then
+            echo "The client failed. The server's output:"; cat /tmp/server.log; exit 1
+          fi
+          kill %1

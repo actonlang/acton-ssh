@@ -4,8 +4,8 @@
     .fingerprint = 0xda35516053c953ab,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        // Unmodified upstream release source; this wrapper owns only the Zig
-        // build configuration.
+        // Unmodified upstream release source; this wrapper owns the Zig build
+        // configuration and default-identities.patch, which build.zig applies.
         .libssh_upstream = .{
             .url = "https://www.libssh.org/files/0.12/libssh-0.12.2.tar.xz",
             .hash = "N-V-__8AAAzAYACghIN-RNQ_UyWB44qgZhFOWpMU85CwMJBO",
@@ -18,5 +18,6 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "default-identities.patch",
     },
 }
