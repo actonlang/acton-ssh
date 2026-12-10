@@ -5,6 +5,10 @@
 // build configuration while the library source comes from an unmodified
 // upstream release tarball.
 //
+// The build changes the upstream source with default-identities.patch, whose
+// description says what it changes and why. It applies the patch with
+// patch(1), which the build host must have.
+//
 // libssh's crypto backend is mbedtls. We compile against Acton's mbedtls
 // headers — located via the -Dacton_sysdeps build option from Build.act,
 // pointing at the toolchain's <dist>/deps — but we do NOT link mbedtls
@@ -301,11 +305,51 @@ pub fn build(b: *std.Build) void {
         "src/external/libcrux_mlkem768_sha3.c",
     }) catch unreachable;
 
+    // TODO: upstream default-identities.patch, then drop it and this step.
+    // libssh issue #354 reports the same cause, that the default identities
+    // ignore SSH_OPTIONS_SSH_DIR since 0.12.0:
+    // https://gitlab.com/libssh/libssh-mirror/-/issues/354
+    // A fix for it was closed to be split into smaller changes:
+    // https://gitlab.com/libssh/libssh-mirror/-/merge_requests/803
+    //
+    // The files that default-identities.patch changes. The step copies them
+    // into a directory of its own and patches them there, since the upstream
+    // files are in the shared package cache. -F 0 allows no fuzz, and -f asks
+    // no questions, so a hunk that does not apply stops the build, and so
+    // does a patch that changes a file missing from this list. Each file that
+    // the library compiles is compiled from its patched copy instead of the
+    // upstream one.
+    const patched_files = [_][]const u8{ "src/options.c", "src/session.c" };
+    const patch = b.addSystemCommand(&.{ "sh", "-c",
+        \\set -e
+        \\patch_file=$1 out=$2
+        \\shift 2
+        \\while [ $# -gt 0 ]; do
+        \\    mkdir -p "$out/$(dirname "$1")"
+        \\    cp "$2" "$out/$1"
+        \\    shift 2
+        \\done
+        \\patch -s -f -p1 -F 0 -d "$out" < "$patch_file"
+    , "sh" });
+    patch.addFileArg(b.path("default-identities.patch"));
+    const patched = patch.addOutputDirectoryArg("libssh");
+    for (patched_files) |sub_path| {
+        patch.addArg(sub_path);
+        patch.addFileArg(upstream.path(sub_path));
+        for (source_files.items, 0..) |file, i| {
+            if (!std.mem.eql(u8, file, sub_path)) continue;
+            _ = source_files.orderedRemove(i);
+            lib.root_module.addCSourceFile(.{ .file = patched.path(b, sub_path), .flags = flags.items });
+            break;
+        }
+    }
+
     lib.root_module.addCSourceFiles(.{
         .root = upstream.path("."),
         .files = source_files.items,
         .flags = flags.items,
     });
+
     lib.root_module.addIncludePath(upstream.path("include"));
     // mbedtls headers only — the objects are linked via Acton's base at the final
     // executable link (see top-of-file note). acton_sysdeps points at the

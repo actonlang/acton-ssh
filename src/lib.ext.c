@@ -131,6 +131,11 @@
  *     paths are pinned to /dev/null at session init: left unset, ssh_connect
  *     would default them to ~/.ssh/known_hosts and /etc/ssh/ssh_known_hosts
  *     and read both during key exchange to order host key algorithms.
+ *   - The client's SSH directory is pinned to /dev/null as well, so that
+ *     ssh_connect needs no home directory (see
+ *     deps/libssh/default-identities.patch). The client reads no files in
+ *     that directory: it authenticates only with in-memory keys and
+ *     passwords.
  *   - Server host keys are generated in-memory unless key material is provided.
  */
 #include <ctype.h>
@@ -2687,6 +2692,12 @@ $R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont, $action r
     rc = ssh_options_set(c->session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, "/dev/null");
     if (rc != SSH_OK) {
         client_fail(c, CLIENT_ERR_SSH, "Failed to disable SSH global known_hosts files");
+        return $R_CONT(c$cont, B_None);
+    }
+    /* So that ssh_connect needs no home directory; see the header note. */
+    rc = ssh_options_set(c->session, SSH_OPTIONS_SSH_DIR, "/dev/null");
+    if (rc != SSH_OK) {
+        client_fail(c, CLIENT_ERR_SSH, "Failed to set the SSH directory");
         return $R_CONT(c$cont, B_None);
     }
 
