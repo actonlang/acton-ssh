@@ -1554,6 +1554,59 @@ def _test_connect_refused(t: testing.EnvT):
     ConnectRefusedTester(t)
 
 
+actor NulHostTester(t: testing.EnvT):
+    """A NUL byte in the host fails the connect. libssh takes the host as a C
+    string, which would end at the NUL and connect to 127.0.0.1."""
+    var done = False
+
+    def on_timeout():
+        if done:
+            return
+        done = True
+        t.error(Exception("timeout waiting for the NUL host error"))
+
+    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+        c.accept_hostkey()
+
+    def on_connect(c: ssh.Client, err: ?Exception):
+        if done:
+            return
+        done = True
+        if err is None:
+            c.close()
+            t.error(Exception("connect succeeded with a NUL byte in the host"))
+            return
+        nul_error = False
+        if err is not None and isinstance(err, ssh.SshError):
+            nul_error = err.error_message == "NUL byte in SSH host"
+        if not nul_error:
+            t.error(Exception("want SshError for the NUL byte, got " + repr(err)))
+            return
+        t.success()
+
+    def on_client_close(c: ssh.Client, reason: str):
+        pass
+
+    client = ssh.Client(
+        net.TCPConnectCap(net.TCPCap(net.NetCap(t.env.cap))),
+        "127.0.0.1\x00ignored",
+        TEST_USER,
+        on_connect,
+        on_client_close,
+        on_hostkey,
+        password=TEST_PASS,
+        connect_timeout=5.0,
+    )
+
+    def __startup__():
+        after 10.0: on_timeout()
+
+
+def _test_nul_host(t: testing.EnvT):
+    """A NUL byte in the host is an error, not a shorter host."""
+    NulHostTester(t)
+
+
 # A throwaway ed25519 keypair generated for tests only. The client and server
 # both receive it as in-memory material; the server authorizes the matching
 # public key (authorized_keys "<type> <base64>" form, no comment).

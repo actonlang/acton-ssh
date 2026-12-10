@@ -141,6 +141,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <libssh/libssh.h>
 #include <libssh/callbacks.h>
 #include <libssh/server.h>
@@ -549,6 +550,24 @@ static void ssh_debug_log(const char *fmt, ...) {
     va_end(ap);
     fprintf(out, "\n");
     fflush(out);
+}
+
+/* A NUL-terminated malloc copy of s, for libssh, which takes C strings. A C
+ * string ends at its first NUL, so if s contains one, or if there is no
+ * memory, this writes why to errmsg, naming s by what, and returns NULL. */
+static char *str_to_cstring(B_str s, const char *what, char *errmsg, size_t errlen) {
+    if (memchr(s->str, 0, (size_t)s->nbytes) != NULL) {
+        snprintf(errmsg, errlen, "NUL byte in SSH %s", what);
+        return NULL;
+    }
+    char *copy = malloc((size_t)s->nbytes + 1);
+    if (copy == NULL) {
+        snprintf(errmsg, errlen, "Unable to copy SSH %s", what);
+        return NULL;
+    }
+    memcpy(copy, s->str, (size_t)s->nbytes);
+    copy[s->nbytes] = '\0';
+    return copy;
 }
 
 static int parse_libssh_log_level(const char *value) {
@@ -1479,8 +1498,18 @@ static void channel_drive(ssh_client_ctx *c, ssh_channel_ctx *ch) {
 
     if (ch->state == CHAN_STATE_OPEN || ch->state == CHAN_STATE_RUNNING) {
         if (ch->pty_pending && !ch->pty_done) {
-            const char *term = ch->term ? (const char *)fromB_str(ch->term) : "xterm-256color";
-            int rc = ssh_channel_request_pty_size(ch->channel, term, ch->cols, ch->rows);
+            char *term = NULL;
+            if (ch->term != NULL) {
+                char errmsg[256] = {0};
+                term = str_to_cstring(ch->term, "terminal type", errmsg, sizeof(errmsg));
+                if (term == NULL) {
+                    channel_fail(c, ch, errmsg);
+                    return;
+                }
+            }
+            int rc = ssh_channel_request_pty_size(ch->channel, term != NULL ? term : "xterm-256color",
+                                                  ch->cols, ch->rows);
+            free(term);
             if (rc == SSH_OK) {
                 ch->pty_done = 1;
             } else if (rc == SSH_AGAIN) {
@@ -1503,9 +1532,23 @@ static void channel_drive(ssh_client_ctx *c, ssh_channel_ctx *ch) {
                     ssh_debug_log("shell req: session=%p blocking=%d", (void *)c->session, ssh_is_blocking(c->session));
                 rc = ssh_channel_request_shell(ch->channel);
             } else if (ch->pending_req == CHAN_REQ_EXEC) {
-                rc = ssh_channel_request_exec(ch->channel, (const char *)fromB_str(ch->exec_cmd));
+                char errmsg[256] = {0};
+                char *cmd = str_to_cstring(ch->exec_cmd, "command", errmsg, sizeof(errmsg));
+                if (cmd == NULL) {
+                    channel_fail(c, ch, errmsg);
+                    return;
+                }
+                rc = ssh_channel_request_exec(ch->channel, cmd);
+                free(cmd);
             } else if (ch->pending_req == CHAN_REQ_SUBSYSTEM) {
-                rc = ssh_channel_request_subsystem(ch->channel, (const char *)fromB_str(ch->subsystem));
+                char errmsg[256] = {0};
+                char *name = str_to_cstring(ch->subsystem, "subsystem name", errmsg, sizeof(errmsg));
+                if (name == NULL) {
+                    channel_fail(c, ch, errmsg);
+                    return;
+                }
+                rc = ssh_channel_request_subsystem(ch->channel, name);
+                free(name);
             }
 
             if (rc == SSH_OK) {
@@ -1741,11 +1784,19 @@ static int import_private_key(sshQ_libQ_PrivateKey key_value,
         snprintf(errmsg, errlen, "Unable to copy SSH private key material");
         return SSH_ERROR;
     }
-    const char *passphrase = key_value->passphrase != NULL ?
-        (const char *)fromB_str(key_value->passphrase) : NULL;
+    char *passphrase = NULL;
+    if (key_value->passphrase != NULL) {
+        passphrase = str_to_cstring(key_value->passphrase, "private key passphrase", errmsg, errlen);
+        if (passphrase == NULL) {
+            clear_and_free(encoded, (size_t)material->nbytes + 1);
+            return SSH_ERROR;
+        }
+    }
     ssh_key key = NULL;
     int rc = ssh_pki_import_privkey_base64(encoded, passphrase, NULL, NULL, &key);
     clear_and_free(encoded, (size_t)material->nbytes + 1);
+    if (passphrase != NULL)
+        clear_and_free(passphrase, (size_t)key_value->passphrase->nbytes + 1);
     if (rc != SSH_OK || key == NULL) {
         ssh_key_free(key);
         snprintf(errmsg, errlen, "Failed to import SSH private key material");
@@ -1769,7 +1820,12 @@ static int session_set_algorithm(ssh_session session,
                                  size_t errlen) {
     if (algorithms == NULL)
         return SSH_OK;
-    if (ssh_options_set(session, option, fromB_str(algorithms)) == SSH_OK)
+    char *list = str_to_cstring(algorithms, label, errmsg, errlen);
+    if (list == NULL)
+        return SSH_ERROR;
+    int rc = ssh_options_set(session, option, list);
+    free(list);
+    if (rc == SSH_OK)
         return SSH_OK;
     snprintf(errmsg, errlen, "Failed to set SSH %s: %s",
              label, ssh_get_error(session));
@@ -1784,7 +1840,12 @@ static int bind_set_algorithm(ssh_bind bind,
                               size_t errlen) {
     if (algorithms == NULL)
         return SSH_OK;
-    if (ssh_bind_options_set(bind, option, fromB_str(algorithms)) == SSH_OK)
+    char *list = str_to_cstring(algorithms, label, errmsg, errlen);
+    if (list == NULL)
+        return SSH_ERROR;
+    int rc = ssh_bind_options_set(bind, option, list);
+    free(list);
+    if (rc == SSH_OK)
         return SSH_OK;
     snprintf(errmsg, errlen, "Failed to set SSH server %s: %s",
              label, ssh_get_error(bind));
@@ -1950,7 +2011,8 @@ static enum ssh_known_hosts_e client_known_hosts_state(ssh_client_ctx *c,
         return SSH_KNOWN_HOSTS_ERROR;
 
     sshQ_libQ_Client actor = client_actor_ref(c);
-    const char *host = actor != NULL ? (const char *)fromB_str(actor->_host) : NULL;
+    char errmsg[256] = {0};
+    char *host = actor != NULL ? str_to_cstring(actor->_host, "host", errmsg, sizeof(errmsg)) : NULL;
     if (host == NULL) {
         ssh_key_free(server_key);
         return SSH_KNOWN_HOSTS_ERROR;
@@ -1965,6 +2027,7 @@ static enum ssh_known_hosts_e client_known_hosts_state(ssh_client_ctx *c,
         if (lookup != NULL)
             snprintf(lookup, lookup_len, "[%s]:%u", host, (unsigned int)actor->port);
     }
+    free(host);
     if (lookup == NULL) {
         ssh_key_free(server_key);
         return SSH_KNOWN_HOSTS_ERROR;
@@ -2116,7 +2179,11 @@ static int client_auth_step(ssh_client_ctx *c, char *errmsg, size_t errlen, clie
     }
 
     if (actor->_password != NULL) {
-        int rc = ssh_userauth_password(c->session, NULL, (const char *)fromB_str(actor->_password));
+        char *password = str_to_cstring(actor->_password, "password", errmsg, errlen);
+        if (password == NULL)
+            return SSH_AUTH_ERROR;
+        int rc = ssh_userauth_password(c->session, NULL, password);
+        clear_and_free(password, (size_t)actor->_password->nbytes + 1);
         if (rc == SSH_AUTH_SUCCESS)
             return SSH_AUTH_SUCCESS;
         if (rc == SSH_AUTH_AGAIN)
@@ -2638,7 +2705,7 @@ B_str sshQ_libQ_version() {
 
 B_NoneType sshQ_libQ__debug(B_str msg) {
     if (ssh_debug_enabled) {
-        ssh_debug_log("%s", fromB_str(msg));
+        ssh_debug_log("%.*s", msg->nbytes < INT_MAX ? (int)msg->nbytes : INT_MAX, (const char *)msg->str);
     }
     return B_None;
 }
@@ -2701,7 +2768,14 @@ $R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont, $action r
         return $R_CONT(c$cont, B_None);
     }
 
-    rc = ssh_options_set(c->session, SSH_OPTIONS_HOST, fromB_str(self->_host));
+    char copy_errmsg[256] = {0};
+    char *host = str_to_cstring(self->_host, "host", copy_errmsg, sizeof(copy_errmsg));
+    if (host == NULL) {
+        client_fail(c, CLIENT_ERR_SSH, copy_errmsg);
+        return $R_CONT(c$cont, B_None);
+    }
+    rc = ssh_options_set(c->session, SSH_OPTIONS_HOST, host);
+    free(host);
     if (rc != SSH_OK) {
         client_fail(c, CLIENT_ERR_SSH, "Failed to set SSH host");
         return $R_CONT(c$cont, B_None);
@@ -2711,7 +2785,13 @@ $R sshQ_libQ_ClientD__initG_local(sshQ_libQ_Client self, $Cont c$cont, $action r
         client_fail(c, CLIENT_ERR_SSH, "Failed to set SSH port");
         return $R_CONT(c$cont, B_None);
     }
-    rc = ssh_options_set(c->session, SSH_OPTIONS_USER, fromB_str(self->_username));
+    char *username = str_to_cstring(self->_username, "username", copy_errmsg, sizeof(copy_errmsg));
+    if (username == NULL) {
+        client_fail(c, CLIENT_ERR_SSH, copy_errmsg);
+        return $R_CONT(c$cont, B_None);
+    }
+    rc = ssh_options_set(c->session, SSH_OPTIONS_USER, username);
+    free(username);
     if (rc != SSH_OK) {
         client_fail(c, CLIENT_ERR_SSH, "Failed to set SSH username");
         return $R_CONT(c$cont, B_None);
@@ -2808,7 +2888,8 @@ $R sshQ_libQ_ClientD_reject_hostkeyG_local(sshQ_libQ_Client self, $Cont c$cont, 
         return $R_CONT(c$cont, B_None);
 
     char errmsg[256] = {0};
-    snprintf(errmsg, sizeof(errmsg), "Host key rejected: %s", fromB_str(reason));
+    int reason_len = reason->nbytes < (int64_t)sizeof(errmsg) ? (int)reason->nbytes : (int)sizeof(errmsg);
+    snprintf(errmsg, sizeof(errmsg), "Host key rejected: %.*s", reason_len, (const char *)reason->str);
     client_fail(c, CLIENT_ERR_HOSTKEY, errmsg);
 
     return $R_CONT(c$cont, B_None);
@@ -4590,9 +4671,15 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action r
         return $R_CONT(c$cont, B_None);
     }
 
-    const char *host = (const char *)fromB_str(self->_host);
+    char copy_errmsg[256] = {0};
+    char *host = str_to_cstring(self->_host, "bind address", copy_errmsg, sizeof(copy_errmsg));
+    if (host == NULL) {
+        server_fail(s, copy_errmsg);
+        return $R_CONT(c$cont, B_None);
+    }
     int port = (int)self->_port;
     rc = ssh_bind_options_set(s->bind, SSH_BIND_OPTIONS_BINDADDR, host);
+    free(host);
     if (rc != SSH_OK) {
         server_fail(s, "Failed to set bind address");
         return $R_CONT(c$cont, B_None);
@@ -4635,10 +4722,15 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action r
             s->hostkey = NULL;
         }
     } else {
-        const char *type_str = (const char *)fromB_str(self->_host_key_type);
+        char *type_str = str_to_cstring(self->_host_key_type, "host key type", copy_errmsg, sizeof(copy_errmsg));
+        if (type_str == NULL) {
+            server_fail(s, copy_errmsg);
+            return $R_CONT(c$cont, B_None);
+        }
         int param = (int)self->_host_key_bits;
         int default_param = 0;
         enum ssh_keytypes_e type = parse_hostkey_type(type_str, &default_param);
+        free(type_str);
         if (type == SSH_KEYTYPE_UNKNOWN) {
             server_fail(s, "Unsupported host key type");
             return $R_CONT(c$cont, B_None);
@@ -4664,7 +4756,7 @@ $R sshQ_libQ_ServerD__initG_local(sshQ_libQ_Server self, $Cont c$cont, $action r
 
     ssh_bind_set_blocking(s->bind, 0);
 
-    if (host[0] == '\0') {
+    if (self->_host->nbytes == 0) {
         int fd = listen_any_address(port);
         if (fd < 0) {
             char errmsg[256] = {0};
