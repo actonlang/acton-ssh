@@ -34,12 +34,13 @@ Acton server, to OpenSSH `sshd`, or be driven by the OpenSSH `ssh` client.
 
 ## Requirements
 
-This package builds an upstream libssh release with the Zig wrapper in
-[`deps/libssh`](deps/libssh), which applies one patch,
-[`default-identities.patch`](deps/libssh/default-identities.patch), so that a
-client connects in a process that has no home directory. libuv supplies
-readiness notifications and the binding advances libssh through its public
-nonblocking `ssh_event` API. The dependency is declared in
+This package builds libssh with the Zig wrapper in [`deps/libssh`](deps/libssh).
+The source is the
+[`acton-0.12.2`](https://github.com/actonlang/libssh/tree/acton-0.12.2) branch
+of our actonlang/libssh fork. The fork is based on the libssh 0.12.2 release,
+with our patches for default identites, etc added.
+libuv supplies readiness notifications and the binding advances libssh
+through its public nonblocking `ssh_event` API. The dependency is declared in
 [`Build.act`](Build.act).
 
 libssh's compression methods use zlib from the
