@@ -4285,11 +4285,11 @@ static void server_accept(ssh_server_ctx *s) {
         ACTON_STORE(s, s->sessions, sess);
 
         if (act) {
-            act->$class->on_session_pending(act, sess->pending_id,
-                                            actStrFromCStringCopy(local_address),
-                                            local_port,
-                                            actStrFromCStringCopy(remote_address),
-                                            remote_port);
+            act->$class->session_accepted(act, sess->pending_id,
+                                          actStrFromCStringCopy(local_address),
+                                          local_port,
+                                          actStrFromCStringCopy(remote_address),
+                                          remote_port);
         }
     }
 }

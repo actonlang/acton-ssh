@@ -75,13 +75,13 @@ actor main(env):
             c.close()
         env.exit(code)
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         # WARNING: accepting any host key is insecure. In production, compare
         # info.fingerprint against a known value before accepting.
         print("host key [" + state + "]", info.key_type, info.fingerprint)
         c.accept_hostkey()
 
-    def on_connect(c: ssh.Client, err: ?Exception):
+    def connected(c: ssh.Client, err: ?Exception):
         if err is not None:
             print("connect error:", err)
             finish(1)
@@ -91,14 +91,14 @@ actor main(env):
             reader = file.ReadFile(file.ReadFileCap(file.FileCap(env.cap)), src)
             data = await async reader.read()
             await async reader.close()
-            ssh.ScpPut(c, dst, data, on_put_done, timeout=300.0)
+            ssh.ScpPut(c, dst, data, put_finished, timeout=300.0)
         else:
-            ssh.ScpGet(c, src, on_get_data, on_get_done, timeout=300.0)
+            ssh.ScpGet(c, src, chunk_received, get_finished, timeout=300.0)
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         pass
 
-    def on_put_done(op: ssh.ScpPut, err: ?str):
+    def put_finished(op: ssh.ScpPut, err: ?str):
         if err is not None:
             print("put failed:", err)
             finish(1)
@@ -106,10 +106,10 @@ actor main(env):
         print("sent", len(data), "bytes to", dst)
         check_md5(dst)
 
-    def on_get_data(op: ssh.ScpGet, chunk: bytes):
+    def chunk_received(op: ssh.ScpGet, chunk: bytes):
         parts.append(chunk)
 
-    def on_get_done(op: ssh.ScpGet, err: ?str):
+    def get_finished(op: ssh.ScpGet, err: ?str):
         if err is not None:
             print("get failed:", err)
             finish(1)
@@ -125,11 +125,11 @@ actor main(env):
         """With --remote-md5, run md5sum on remote_path; otherwise exit."""
         c = client
         if remote_md5 and c is not None:
-            ssh.RunCommand(c, "md5sum -- " + sh_quote(remote_path), on_md5_done, timeout=300.0)
+            ssh.RunCommand(c, "md5sum -- " + sh_quote(remote_path), md5_finished, timeout=300.0)
         else:
             finish(0)
 
-    def on_md5_done(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
+    def md5_finished(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
         if error is not None:
             print("MD5 check failed:", error)
             finish(1)
@@ -191,9 +191,9 @@ actor main(env):
             net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
             host,
             user,
-            on_connect,
-            on_close,
-            on_hostkey,
+            connected,
+            closed,
+            hostkey_received,
             password=password,
             private_keys=private_keys,
             port=u16(args.get_int("port")),

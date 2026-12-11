@@ -16,14 +16,14 @@ actor main(env):
 
     var client: ?ssh.Client = None
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         print("HOSTKEY", state, info.key_type, info.fingerprint)
         c.accept_hostkey()
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         pass
 
-    def on_run_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err_out: bytes, error: ?str):
+    def run_exited(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err_out: bytes, error: ?str):
         if error is not None:
             print("RUN-ERROR", error)
             env.exit(1)
@@ -59,21 +59,21 @@ actor main(env):
             private_keys = [ssh.PrivateKey(reader.read())]
             await async reader.close()
 
-        def on_connect(c: ssh.Client, err: ?Exception):
+        def connected(c: ssh.Client, err: ?Exception):
             if err is not None:
                 print("CONNECT-ERROR", err)
                 env.exit(1)
                 return
             print("CONNECTED")
-            ssh.RunCommand(c, cmd, on_run_exit, timeout=15.0)
+            ssh.RunCommand(c, cmd, run_exited, timeout=15.0)
 
         client = ssh.Client(
             net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
             host,
             user,
-            on_connect,
-            on_close,
-            on_hostkey,
+            connected,
+            closed,
+            hostkey_received,
             password=password,
             private_keys=private_keys,
             port=port,

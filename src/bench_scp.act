@@ -87,15 +87,15 @@ actor RetainBench(env: Env, login: Login, remote_path: str, size_mib: int, count
         print("FAIL: " + msg)
         finish(1)
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         # WARNING: accepting any host key is insecure.
         print("host key [" + state + "] " + info.key_type + " " + info.fingerprint)
         c.accept_hostkey()
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         pass
 
-    def on_connect(c: ssh.Client, err: ?Exception):
+    def connected(c: ssh.Client, err: ?Exception):
         if err is not None:
             fail("connect: " + str(err))
             return
@@ -111,9 +111,9 @@ actor RetainBench(env: Env, login: Login, remote_path: str, size_mib: int, count
             step += 1
             data = make_buffer(size_mib, step)
             t_step = time.monotonic_ns()
-            ssh.ScpPut(c, remote_path, data, on_upload_done, timeout=600.0)
+            ssh.ScpPut(c, remote_path, data, upload_finished, timeout=600.0)
 
-    def on_upload_done(op: ssh.ScpPut, err: ?str):
+    def upload_finished(op: ssh.ScpPut, err: ?str):
         if err is not None:
             fail("upload " + str(step) + ": " + err)
             return
@@ -128,7 +128,7 @@ actor RetainBench(env: Env, login: Login, remote_path: str, size_mib: int, count
 
     def __startup__():
         client = ssh.Client(net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
-                            login.host, login.user, on_connect, on_close, on_hostkey,
+                            login.host, login.user, connected, closed, hostkey_received,
                             password=login.password, private_keys=login.private_keys,
                             port=login.port, max_write_buffer=0)
 

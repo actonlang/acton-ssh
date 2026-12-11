@@ -72,21 +72,21 @@ import ssh
 actor main(env):
     var client: ?ssh.Client = None
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         # Verify info.fingerprint against a known value in production.
         c.accept_hostkey()
 
-    def on_connect(c: ssh.Client, err: ?Exception):
+    def connected(c: ssh.Client, err: ?Exception):
         if err is not None:
             print("connect failed:", err)
             env.exit(1)
             return
-        ssh.RunCommand(c, "uname -a", on_exit, timeout=30.0)
+        ssh.RunCommand(c, "uname -a", exited, timeout=30.0)
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         pass
 
-    def on_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
+    def exited(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
         if error is None:
             print(out.decode(), end="")
         if client is not None:
@@ -96,7 +96,7 @@ actor main(env):
     client = ssh.Client(
         net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
         "example.com", "alice",
-        on_connect, on_close, on_hostkey,
+        connected, closed, hostkey_received,
         password="secret", port=u16(22))
 ```
 
@@ -107,11 +107,11 @@ import net
 import ssh
 
 actor main(env):
-    def on_listen(s: ssh.Server, err: ?str):
+    def listened(s: ssh.Server, err: ?str):
         if err is None:
             print("listening")
 
-    def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+    def auth_requested(sess: ssh.ServerSession, req: ssh.AuthRequest):
         # req.method is "password" or "publickey". For publickey, libssh has
         # already verified the signature; just decide if req.pubkey is allowed.
         if req.method == "password" and req.password == "secret":
@@ -119,26 +119,26 @@ actor main(env):
         else:
             sess.reject_auth("denied")
 
-    def on_channel_open(sess: ssh.ServerSession):
-        sess.accept_channel(ssh.ServerChannel(sess, on_data, on_stderr, on_chan_close))
+    def channel_requested(sess: ssh.ServerSession):
+        sess.accept_channel(ssh.ServerChannel(sess, data_received, stderr_received, channel_closed))
 
-    def on_exec(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
+    def exec_requested(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
         ch.accept_request()
         ch.write(("you ran: " + cmd + "\n").encode())
         ch.send_exit_status(0)
         ch.close()
 
-    def on_data(ch, data): pass
-    def on_stderr(ch, data): pass
-    def on_chan_close(ch, reason): pass
-    def on_server_close(s, reason): pass
-    def on_session(sess): pass
+    def data_received(ch, data): pass
+    def stderr_received(ch, data): pass
+    def channel_closed(ch, reason): pass
+    def server_closed(s, reason): pass
+    def session_started(sess): pass
 
     ssh.Server(
         net.TCPListenCap(net.TCPCap(net.NetCap(env.cap))),
         "0.0.0.0", u16(2222),
-        on_listen, on_server_close, on_session,
-        on_auth, on_channel_open, on_exec)
+        listened, server_closed, session_started,
+        auth_requested, channel_requested, exec_requested)
 ```
 
 Runnable versions of both are in [`src/example_client.act`](src/example_client.act)
@@ -182,11 +182,11 @@ transport = ssh.TransportConfig(
     minimum_rsa_bits=3072,
 )
 
-client = ssh.Client(connect_cap, host, user, on_connect, on_close,
+client = ssh.Client(connect_cap, host, user, connected, closed,
                     password=password, port=u16(22), transport=transport)
 
-server = ssh.Server(listen_cap, host, u16(22), on_listen, on_close,
-                    on_session, on_auth, on_channel_open,
+server = ssh.Server(listen_cap, host, u16(22), listened, server_closed,
+                    session_started, auth_requested, channel_requested,
                     transport=transport)
 ```
 
@@ -221,14 +221,14 @@ private_key = ssh.PrivateKey(private_key_bytes,
                              passphrase=passphrase,
                              certificate=certificate_bytes)
 
-client = ssh.Client(connect_cap, host, user, on_connect, on_close,
+client = ssh.Client(connect_cap, host, user, connected, closed,
                     password=password,
                     private_keys=[private_key],
                     known_hosts=known_hosts_bytes,
                     port=u16(22), transport=transport)
 
-server = ssh.Server(listen_cap, host, u16(22), on_listen, on_close,
-                    on_session, on_auth, on_channel_open,
+server = ssh.Server(listen_cap, host, u16(22), listened, server_closed,
+                    session_started, auth_requested, channel_requested,
                     host_keys=[private_key], transport=transport)
 ```
 

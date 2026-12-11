@@ -16,21 +16,21 @@ and integrated with Acton's libuv loop. The main actors are:
 - ServerChannel: server-side data stream for a single channel.
 
 Usage sketch (client):
-  def on_connect(c, err):
+  def connected(c, err):
       if err is not None: ...
-      Channel(c, on_open, on_stdout, on_stderr, on_exit, on_close)
+      Channel(c, opened, stdout_received, stderr_received, exited, closed)
 
-  def on_hostkey(c, state, info):
+  def hostkey_received(c, state, info):
       if state == HOSTKEY_OK: c.accept_hostkey()
       else: c.reject_hostkey("...")
 
 Usage sketch (server):
-  def on_auth(sess, req):
+  def auth_requested(sess, req):
       # req.method is "password" or "publickey"; see AuthRequest.
       if authorized(req): sess.accept_auth()
       else: sess.reject_auth("denied")
-  def on_channel_open(sess): sess.accept_channel(ServerChannel(...))
-  def on_subsystem(sess, ch, name): ch.accept_request(); ch.write(...)
+  def channel_requested(sess): sess.accept_channel(ServerChannel(...))
+  def subsystem_requested(sess, ch, name): ch.accept_request(); ch.write(...)
 
 Server authentication:
   - Both password and publickey methods are advertised to clients. For
@@ -1000,7 +1000,7 @@ actor RunCommand(client: Client,
         _done = True
         on_exit(ch, _exit_code, _exit_signal, out_buf, err_buf, _error)
 
-    def _on_open(ch: Channel, err: ?str):
+    def _opened(ch: Channel, err: ?str):
         if _done:
             return
         if err is not None:
@@ -1009,19 +1009,19 @@ actor RunCommand(client: Client,
             return
         ch.request_exec(cmd)
 
-    def _on_stdout(ch: Channel, data: ?bytes):
+    def _stdout_received(ch: Channel, data: ?bytes):
         if _done:
             return
         if data is not None:
             out_buf += data
 
-    def _on_stderr(ch: Channel, data: ?bytes):
+    def _stderr_received(ch: Channel, data: ?bytes):
         if _done:
             return
         if data is not None:
             err_buf += data
 
-    def _on_exit(ch: Channel, code: int, sig: ?str):
+    def _exited(ch: Channel, code: int, sig: ?str):
         if _done:
             return
         _exit_code = code
@@ -1030,14 +1030,14 @@ actor RunCommand(client: Client,
     # The channel calls on_close last, after on_exit and the end of stdout
     # and stderr, also when the server refuses the command. After a restore
     # from the database, on_close comes alone.
-    def _on_close(ch: Channel, reason: str):
+    def _closed(ch: Channel, reason: str):
         if _done:
             return
         if _error is None and reason != "closed":
             _error = reason
         _finish(ch)
 
-    var _channel = Channel(client, _on_open, _on_stdout, _on_stderr, _on_exit, _on_close)
+    var _channel = Channel(client, _opened, _stdout_received, _stderr_received, _exited, _closed)
 
     def __startup__():
         if timeout is not None:
@@ -1045,13 +1045,13 @@ actor RunCommand(client: Client,
             # timers. Until it fires, the pending timer keeps this actor alive, and
             # with it out_buf and err_buf, up to timeout seconds after the command
             # started.
-            def _on_timeout():
+            def _timed_out():
                 if _done:
                     return
                 _error = "timeout"
                 _finish(_channel)
                 _channel.close()
-            after timeout: _on_timeout()
+            after timeout: _timed_out()
 
 
 
@@ -1290,7 +1290,7 @@ actor ScpPut(client: Client,
         _finish(_scp_with_stderr(err, _stderr))
         ch.close()
 
-    def _on_write_progress(ch: Channel, sent: int):
+    def _written(ch: Channel, sent: int):
         report = on_progress
         if report is not None and not _done:
             n = _scp_put_progress(sent, len(header), len(data))
@@ -1319,7 +1319,7 @@ actor ScpPut(client: Client,
                 ch.send_eof()
                 _state = "complete"
 
-    def _on_open(ch: Channel, err: ?str):
+    def _opened(ch: Channel, err: ?str):
         if _done:
             return
         if err is not None:
@@ -1327,7 +1327,7 @@ actor ScpPut(client: Client,
             return
         ch.request_exec("scp -t " + _scp_quote(remote_path))
 
-    def _on_stdout(ch: Channel, chunk: ?bytes):
+    def _stdout_received(ch: Channel, chunk: ?bytes):
         if _done:
             return
         if chunk is not None:
@@ -1335,15 +1335,15 @@ actor ScpPut(client: Client,
             _rx = chunk if len(_rx) == 0 else _rx + chunk
             _advance(ch)
 
-    def _on_stderr(ch: Channel, chunk: ?bytes):
+    def _stderr_received(ch: Channel, chunk: ?bytes):
         if chunk is not None and len(_stderr) < _SCP_MAX_STDERR:
             _stderr += chunk
 
-    def _on_exit(ch: Channel, code: int, sig: ?str):
+    def _exited(ch: Channel, code: int, sig: ?str):
         _exit_code = code
         _exit_signal = sig
 
-    def _on_close(ch: Channel, reason: str):
+    def _closed(ch: Channel, reason: str):
         if _done:
             return
         why = reason
@@ -1351,7 +1351,7 @@ actor ScpPut(client: Client,
             why = reason + " (data is larger than the Client's max_write_buffer)"
         _finish(_scp_close_error(_state == "complete", why, _exit_code, _exit_signal, _stderr))
 
-    var _channel = Channel(client, _on_open, _on_stdout, _on_stderr, _on_exit, _on_close, _on_write_progress)
+    var _channel = Channel(client, _opened, _stdout_received, _stderr_received, _exited, _closed, _written)
 
     def __startup__():
         if timeout is not None:
@@ -1359,12 +1359,12 @@ actor ScpPut(client: Client,
             # timers. Until it fires, the pending timer keeps this actor alive, and
             # with it a reference to data, up to timeout seconds after the upload
             # started.
-            def _on_timeout():
+            def _timed_out():
                 if _done:
                     return
                 _finish("timeout")
                 _channel.close()
-            after timeout: _on_timeout()
+            after timeout: _timed_out()
 
 
 
@@ -1469,7 +1469,7 @@ actor ScpGet(client: Client,
             else:
                 return
 
-    def _on_open(ch: Channel, err: ?str):
+    def _opened(ch: Channel, err: ?str):
         if _done:
             return
         if err is not None:
@@ -1478,7 +1478,7 @@ actor ScpGet(client: Client,
         ch.request_exec("scp -f " + _scp_quote(remote_path))
         ch.write(b"\x00")
 
-    def _on_stdout(ch: Channel, chunk: ?bytes):
+    def _stdout_received(ch: Channel, chunk: ?bytes):
         if _done:
             return
         if chunk is not None:
@@ -1488,32 +1488,32 @@ actor ScpGet(client: Client,
             _rx = chunk if len(_rx) == 0 else _rx + chunk
             _advance(ch)
 
-    def _on_stderr(ch: Channel, chunk: ?bytes):
+    def _stderr_received(ch: Channel, chunk: ?bytes):
         if chunk is not None and len(_stderr) < _SCP_MAX_STDERR:
             _stderr += chunk
 
-    def _on_exit(ch: Channel, code: int, sig: ?str):
+    def _exited(ch: Channel, code: int, sig: ?str):
         _exit_code = code
         _exit_signal = sig
 
-    def _on_close(ch: Channel, reason: str):
+    def _closed(ch: Channel, reason: str):
         if _done:
             return
         _finish(_scp_close_error(_state == "complete", reason, _exit_code, _exit_signal, _stderr))
 
-    var _channel = Channel(client, _on_open, _on_stdout, _on_stderr, _on_exit, _on_close)
+    var _channel = Channel(client, _opened, _stdout_received, _stderr_received, _exited, _closed)
 
     def __startup__():
         if timeout is not None:
             # TODO: cancel this timer in _finish once Acton supports cancelling
             # timers. Until it fires, the pending timer keeps this actor alive, up
             # to timeout seconds after the download started.
-            def _on_timeout():
+            def _timed_out():
                 if _done:
                     return
                 _finish("timeout")
                 _channel.close()
-            after timeout: _on_timeout()
+            after timeout: _timed_out()
 
 
 
@@ -1641,7 +1641,7 @@ actor Server(cap: net.TCPListenCap,
         if _server is not None:
             _cleanup_native()
 
-    action def on_session_pending(session_id: u64, local_address: str, local_port: int, remote_address: str, remote_port: int) -> None:
+    action def session_accepted(session_id: u64, local_address: str, local_port: int, remote_address: str, remote_port: int) -> None:
         ServerSession(self,
                       session_id,
                       local_address,
@@ -1655,7 +1655,7 @@ actor Server(cap: net.TCPListenCap,
                       on_session_close,
                       on_shell)
 
-    action def on_session_ready(session: ServerSession) -> None:
+    action def session_attached(session: ServerSession) -> None:
         on_session(session)
 
     action def _resume() -> None:
@@ -1707,7 +1707,7 @@ actor ServerSession(server: Server,
     var _on_subsystem: ?action(ServerSession, ServerChannel, str) -> None = on_subsystem
     var _on_shell: ?action(ServerSession, ServerChannel, ?PtyRequest) -> None = on_shell
     # What _resume reports from after a restore from the database:
-    # _attached is set when the session sends server.on_session_ready,
+    # _attached is set when the session sends server.session_attached,
     # which gives on_session, and _ended when on_close fires
     var _attached = False
     var _ended = False
@@ -1740,7 +1740,7 @@ actor ServerSession(server: Server,
         _attach(session_id, _report_close)
         if _session_id is not None:
             _attached = True
-            server.on_session_ready(self)
+            server.session_attached(self)
             _drive_attached()
 
     action def accept_auth() -> None:
