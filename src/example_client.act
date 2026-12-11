@@ -23,16 +23,16 @@ actor main(env):
 
     var client: ?ssh.Client = None
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         # WARNING: accepting any host key is insecure. In production, compare
         # info.fingerprint against a known value before accepting.
         print("host key [" + state + "]", info.key_type, info.fingerprint)
         c.accept_hostkey()
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         pass
 
-    def on_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err_out: bytes, error: ?str):
+    def exited(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err_out: bytes, error: ?str):
         if error is not None:
             print("run error:", error)
             if client is not None:
@@ -70,20 +70,20 @@ actor main(env):
             private_keys = [ssh.PrivateKey(reader.read())]
             await async reader.close()
 
-        def on_connect(c: ssh.Client, err: ?Exception):
+        def connected(c: ssh.Client, err: ?Exception):
             if err is not None:
                 print("connect error:", err)
                 env.exit(1)
                 return
-            ssh.RunCommand(c, cmd, on_exit, timeout=30.0)
+            ssh.RunCommand(c, cmd, exited, timeout=30.0)
 
         client = ssh.Client(
             net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
             host,
             user,
-            on_connect,
-            on_close,
-            on_hostkey,
+            connected,
+            closed,
+            hostkey_received,
             password=password,
             private_keys=private_keys,
             port=port,

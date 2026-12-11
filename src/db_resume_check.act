@@ -77,11 +77,11 @@ actor Tester(env: Env, actondb: str, app: str, verbose: bool, port_chunk: int):
         for line in data.decode().splitlines(False):
             combined_output += psp[paid] + " " + prefix + ": " + line + "\n"
 
-    def on_stderr(p, data):
+    def stderr_received(p, data):
         if data is not None:
             log_process_output(p, "ERR", data)
 
-    def on_stdout(p, data):
+    def stdout_received(p, data):
         if data is not None:
             log_process_output(p, "OUT", data)
 
@@ -92,7 +92,7 @@ actor Tester(env: Env, actondb: str, app: str, verbose: bool, port_chunk: int):
             error("DB Process exited with code: %d terminated with signal: %d" % (exit_code, term_signal))
         are_we_done()
 
-    def on_error(p, error):
+    def failed(p, error):
         print("Error from process:", p, error)
 
     def stop(error: bool, msg: str):
@@ -107,7 +107,7 @@ actor Tester(env: Env, actondb: str, app: str, verbose: bool, port_chunk: int):
         for i in range(3):
             port = port_chunk + (2*i)
             cmd = [actondb, "-p", str(port), "-s", "127.0.0.1:" + str(port_chunk+1)]
-            p = env.process.spawn(cmd, on_stdout, on_stderr, db_on_exit, on_error)
+            p = env.process.spawn(cmd, stdout_received, stderr_received, db_on_exit, failed)
             p_alive += 1
             ps.append(p)
             paid = p.aid()
@@ -170,7 +170,7 @@ actor Tester(env: Env, actondb: str, app: str, verbose: bool, port_chunk: int):
         if state == 0:
             # The app ends its first run by holding its only worker thread
             cmd += ["--rts-wthreads", "1"]
-        p = env.process.spawn(cmd, app_on_stdout, on_stderr, app_on_exit, on_error)
+        p = env.process.spawn(cmd, app_on_stdout, stderr_received, app_on_exit, failed)
         p_alive += 1
         ps.append(p)
         paid = p.aid()

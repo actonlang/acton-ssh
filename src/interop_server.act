@@ -7,7 +7,7 @@ Prints "PORT <n>" once listening. Serves until killed.
   subsystem "echo"   -> echoes all received data back, closes on client EOF
 
 Each channel owns its own lifecycle. exec channels are fully driven by the
-on_exec handler and ignore stdin EOF (the command does not read stdin). The
+exec_requested handler and ignore stdin EOF (the command does not read stdin). The
 echo subsystem closes only when the client signals EOF, so a piped
 `ssh -s ... echo` terminates cleanly.
 """
@@ -54,7 +54,7 @@ actor main(env: Env):
             ch.send_exit_status(0)
             ch.close()
 
-        def on_listen(s: ssh.Server, err: ?str):
+        def listened(s: ssh.Server, err: ?str):
             if err is not None:
                 print("LISTEN-ERROR", err)
                 env.exit(1)
@@ -62,21 +62,21 @@ actor main(env: Env):
             port = await async s.bound_port()
             print("PORT", port)
 
-        def on_server_close(s: ssh.Server, reason: str):
+        def server_closed(s: ssh.Server, reason: str):
             print("SERVER-CLOSED", reason)
             env.exit(0)
 
-        def on_session(sess: ssh.ServerSession):
+        def session_started(sess: ssh.ServerSession):
             pass
 
-        def on_session_close(sess: ssh.ServerSession, reason: str):
+        def session_closed(sess: ssh.ServerSession, reason: str):
             pass
 
         # Optional authorized public key (authorized_keys "<type> <base64>" form,
         # no comment) provided via ACTON_SSH_AUTH_KEY. When set, publickey auth is
         # accepted for that key.
 
-        def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+        def auth_requested(sess: ssh.ServerSession, req: ssh.AuthRequest):
             if req.method == "publickey":
                 ak = auth_key
                 pk = req.pubkey
@@ -91,7 +91,7 @@ actor main(env: Env):
                 sess.reject_auth("invalid credentials")
 
         def srv_on_data(ch: ssh.ServerChannel, data: ?bytes):
-            # An exec channel ("ping") produces its output from on_exec and never
+            # An exec channel ("ping") produces its output from exec_requested and never
             # reads stdin, so its data/EOF is ignored here. The echo subsystem
             # mirrors stdin to stdout and closes on client EOF. Data is echoed
             # unconditionally (only echo channels ever receive data); the close is
@@ -111,10 +111,10 @@ actor main(env: Env):
         def srv_on_close(ch: ssh.ServerChannel, reason: str):
             pass
 
-        def on_channel_open(sess: ssh.ServerSession):
+        def channel_requested(sess: ssh.ServerSession):
             sess.accept_channel(ssh.ServerChannel(sess, srv_on_data, srv_on_stderr, srv_on_close))
 
-        def on_exec(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
+        def exec_requested(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
             set_mode(ch, "exec")
             if cmd == "ping":
                 ch.accept_request()
@@ -127,7 +127,7 @@ actor main(env: Env):
                 ch.send_exit_status(127)
                 ch.close()
 
-        def on_subsystem(sess: ssh.ServerSession, ch: ssh.ServerChannel, name: str):
+        def subsystem_requested(sess: ssh.ServerSession, ch: ssh.ServerChannel, name: str):
             if name == "echo":
                 set_mode(ch, "echo")
                 ch.accept_request()
@@ -140,12 +140,12 @@ actor main(env: Env):
             net.TCPListenCap(net.TCPCap(net.NetCap(env.cap))),
             "127.0.0.1",
             u16(0),
-            on_listen,
-            on_server_close,
-            on_session,
-            on_auth,
-            on_channel_open,
-            on_exec,
-            on_subsystem,
-            on_session_close,
+            listened,
+            server_closed,
+            session_started,
+            auth_requested,
+            channel_requested,
+            exec_requested,
+            subsystem_requested,
+            session_closed,
         )

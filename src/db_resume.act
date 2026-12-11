@@ -201,8 +201,8 @@ actor main(env: Env):
         blocker.hold()
         c6 = _client("C6", "u1", s2_port, 10.0)
         _channel("E", c6)
-        s3 = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_listen, on_server_close,
-                        on_session, on_auth, on_channel_open)
+        s3 = ssh.Server(listen_cap, "127.0.0.1", u16(0), listened, server_closed,
+                        session_started, auth_requested, channel_requested)
         servers.append((name="S3", server=s3))
         for item in sessions:
             if item.name == "sess5":
@@ -263,30 +263,30 @@ actor main(env: Env):
         return "a Server"
 
     def _client(name: str, user: str, port: u16, connect_timeout: float) -> ssh.Client:
-        c = ssh.Client(connect_cap, "127.0.0.1", user, on_connect, on_close, on_hostkey,
+        c = ssh.Client(connect_cap, "127.0.0.1", user, connected, closed, hostkey_received,
                        password=PASSWORD, port=port, connect_timeout=connect_timeout)
         clients.append((name=name, client=c))
         return c
 
     def _channel(name: str, c: ssh.Client):
-        ch = ssh.Channel(c, on_open, on_stdout, on_stderr, on_exit, on_channel_close)
+        ch = ssh.Channel(c, opened, stdout_received, stderr_received, exited, channel_closed)
         channels.append((name=name, channel=ch))
 
     def _accept(name: str, sess: ssh.ServerSession):
         """Accept the pending channel open of sess with a new ServerChannel"""
-        ch = ssh.ServerChannel(sess, on_server_data, on_server_stderr, on_server_channel_close)
+        ch = ssh.ServerChannel(sess, server_data_received, server_stderr_received, server_channel_closed)
         schannels.append((name=name, channel=ch))
         sess.accept_channel(ch)
 
     # Client
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         if ready:
             _report(_client_name(c) + " on_hostkey")
             return
         c.accept_hostkey()
 
-    def on_connect(c: ssh.Client, err: ?Exception):
+    def connected(c: ssh.Client, err: ?Exception):
         name = _client_name(c)
         if err is not None:
             if name == "C4" and not ready:
@@ -305,7 +305,7 @@ actor main(env: Env):
         else:
             _fail("first run: " + name + " connected")
 
-    def on_close(c: ssh.Client, reason: str):
+    def closed(c: ssh.Client, reason: str):
         name = _client_name(c)
         if name == "C3" and not ready:
             _step("C3 on_close " + reason)
@@ -318,7 +318,7 @@ actor main(env: Env):
 
     # Channel
 
-    def on_open(ch: ssh.Channel, err: ?str):
+    def opened(ch: ssh.Channel, err: ?str):
         name = _channel_name(ch)
         if err is not None or ready:
             _late(name + " on_open " + _opt_text(err))
@@ -326,22 +326,22 @@ actor main(env: Env):
             _step("A on_open")
             for item in clients:
                 if item.name == "C1":
-                    runs.append(ssh.RunCommand(item.client, "hold", on_run_exit))
+                    runs.append(ssh.RunCommand(item.client, "hold", run_exited))
         elif name == "D":
             ch.close()
         else:
             _fail("first run: " + name + " opened")
 
-    def on_stdout(ch: ssh.Channel, data: ?bytes):
+    def stdout_received(ch: ssh.Channel, data: ?bytes):
         _step(_channel_name(ch) + " on_stdout")
 
-    def on_stderr(ch: ssh.Channel, data: ?bytes):
+    def stderr_received(ch: ssh.Channel, data: ?bytes):
         _step(_channel_name(ch) + " on_stderr")
 
-    def on_exit(ch: ssh.Channel, code: int, sig: ?str):
+    def exited(ch: ssh.Channel, code: int, sig: ?str):
         _step(_channel_name(ch) + " on_exit")
 
-    def on_channel_close(ch: ssh.Channel, reason: str):
+    def channel_closed(ch: ssh.Channel, reason: str):
         name = _channel_name(ch)
         if name == "D" and not ready:
             for item in clients:
@@ -353,12 +353,12 @@ actor main(env: Env):
             ch.write(b"x")
             ch.close()
 
-    def on_run_exit(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
+    def run_exited(ch: ssh.Channel, code: int, sig: ?str, out: bytes, err: bytes, error: ?str):
         _late("R on_exit " + _opt_text(error))
 
     # Server
 
-    def on_listen(srv: ssh.Server, err: ?str):
+    def listened(srv: ssh.Server, err: ?str):
         if err is not None or ready:
             _late(_server_name(srv) + " on_listen " + _opt_text(err))
             return
@@ -367,16 +367,16 @@ actor main(env: Env):
         _client("C3", "u3", port, 10.0)
         _client("C5", "hold", port, 10.0)
 
-    def on_server_close(srv: ssh.Server, reason: str):
+    def server_closed(srv: ssh.Server, reason: str):
         _late(_server_name(srv) + " on_close " + reason)
         if ready:
             # Does nothing
             srv.close()
 
-    def on_session(sess: ssh.ServerSession):
+    def session_started(sess: ssh.ServerSession):
         _step("S on_session")
 
-    def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+    def auth_requested(sess: ssh.ServerSession, req: ssh.AuthRequest):
         if ready:
             _report("on_auth " + req.user)
             return
@@ -394,7 +394,7 @@ actor main(env: Env):
         sessions.append((name=name, session=sess))
         sess.accept_auth()
 
-    def on_channel_open(sess: ssh.ServerSession):
+    def channel_requested(sess: ssh.ServerSession):
         name = _session_name(sess)
         if ready:
             _report(name + " on_channel_open")
@@ -402,7 +402,7 @@ actor main(env: Env):
             # Not answered, so B stays opening
             _step("B open request")
         elif name == "sess1":
-            # A opens before R (see on_open)
+            # A opens before R (see opened)
             known = [item.name for item in schannels]
             _accept("RA" if "SA" in known else "SA", sess)
         elif name == "sess3":
@@ -410,11 +410,11 @@ actor main(env: Env):
         else:
             _fail("first run: " + name + " on_channel_open")
 
-    def on_exec(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
+    def exec_requested(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
         # Not answered, so R waits for its command
         _step(_schannel_name(ch) + " exec " + cmd)
 
-    def on_session_close(sess: ssh.ServerSession, reason: str):
+    def session_closed(sess: ssh.ServerSession, reason: str):
         name = _session_name(sess)
         if name == "sess3" and not ready:
             # The reason is the server's view of the client closing
@@ -425,13 +425,13 @@ actor main(env: Env):
             # Does nothing
             sess.close()
 
-    def on_server_data(ch: ssh.ServerChannel, data: ?bytes):
+    def server_data_received(ch: ssh.ServerChannel, data: ?bytes):
         _step(_schannel_name(ch) + " on_data")
 
-    def on_server_stderr(ch: ssh.ServerChannel, data: ?bytes):
+    def server_stderr_received(ch: ssh.ServerChannel, data: ?bytes):
         _step(_schannel_name(ch) + " on_stderr")
 
-    def on_server_channel_close(ch: ssh.ServerChannel, reason: str):
+    def server_channel_closed(ch: ssh.ServerChannel, reason: str):
         name = _schannel_name(ch)
         _step(name + " on_close " + reason)
         if ready and name == "SA":
@@ -441,14 +441,14 @@ actor main(env: Env):
 
     # S2, closed before C4 connects to its port
 
-    def on_s2_listen(srv: ssh.Server, err: ?str):
+    def s2_listened(srv: ssh.Server, err: ?str):
         if err is not None or ready:
             _late("S2 on_listen " + _opt_text(err))
             return
         s2_port = await async srv.bound_port()
         srv.close()
 
-    def on_s2_close(srv: ssh.Server, reason: str):
+    def s2_closed(srv: ssh.Server, reason: str):
         if ready:
             _report("S2 on_close " + reason)
             return
@@ -457,7 +457,7 @@ actor main(env: Env):
 
     # L, which never sends C2 the server's banner
 
-    def on_tcp_listen(l: net.TCPListener, err: ?str):
+    def tcp_listened(l: net.TCPListener, err: ?str):
         if ready:
             # net's report of the restore
             return
@@ -468,21 +468,21 @@ actor main(env: Env):
         # Waits for the banner as long as it lives
         _client("C2", "u1", u16(ep.port), 0.0)
 
-    def on_tcp_accept(c: net.TCPListenConnection):
+    def tcp_accepted(c: net.TCPListenConnection):
         if ready:
             _report("L on_accept")
             return
         connection = c
-        c.cb_install(on_tcp_receive, on_tcp_error)
+        c.cb_install(tcp_received, tcp_failed)
         # The connection has installed the callbacks once it answers
         await async c.endpoints()
         _step("L accept")
 
-    def on_tcp_receive(c: net.TCPListenConnection, data: bytes):
+    def tcp_received(c: net.TCPListenConnection, data: bytes):
         # C2's banner
         pass
 
-    def on_tcp_error(c: net.TCPListenConnection, error: str):
+    def tcp_failed(c: net.TCPListenConnection, error: str):
         # After READY only net's report of the restore comes here
         if not ready:
             _fail("first run: L connection on_error " + error)
@@ -492,7 +492,7 @@ actor main(env: Env):
     def pipe_auth(user: str, password: ?str, pubkey: ?bytes, remote_address: str, remote_port: int, respond: action(bool) -> None):
         respond(password == PASSWORD)
 
-    def on_pipe_listen(l: sshpipe.SshPipeListener, err: ?Exception):
+    def pipe_listened(l: sshpipe.SshPipeListener, err: ?Exception):
         if err is not None:
             _late("P on_listen " + _err_text(err))
             return
@@ -504,16 +504,16 @@ actor main(env: Env):
                             password=PASSWORD, subsystem="test",
                             host_key_check=sshpipe.HOST_KEY_CHECK_NONE)
         client_pipe = p
-        p.read_cb(on_client_pipe)
+        p.read_cb(client_pipe_received)
 
-    def on_pipe_accept(l: sshpipe.SshPipeListener, p: sshpipe.SshListenPipe):
+    def pipe_accepted(l: sshpipe.SshPipeListener, p: sshpipe.SshListenPipe):
         if ready:
             _report("P on_accept")
             return
         listen_pipe = p
-        p.read_cb(on_listen_pipe)
+        p.read_cb(listen_pipe_received)
 
-    def on_client_pipe(err: ?Exception, data: ?bytes):
+    def client_pipe_received(err: ?Exception, data: ?bytes):
         if err is not None:
             _late("SshPipe read_cb " + _err_text(err))
         elif data is None:
@@ -521,7 +521,7 @@ actor main(env: Env):
         else:
             _late("SshPipe data")
 
-    def on_listen_pipe(err: ?Exception, data: ?bytes):
+    def listen_pipe_received(err: ?Exception, data: ?bytes):
         if err is not None:
             _late("SshListenPipe read_cb " + _err_text(err))
         elif data is None:
@@ -530,14 +530,14 @@ actor main(env: Env):
             _late("SshListenPipe data")
 
     proc def __startup__():
-        s = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_listen, on_server_close,
-                       on_session, on_auth, on_channel_open, on_exec=on_exec,
-                       on_session_close=on_session_close)
+        s = ssh.Server(listen_cap, "127.0.0.1", u16(0), listened, server_closed,
+                       session_started, auth_requested, channel_requested, on_exec=exec_requested,
+                       on_session_close=session_closed)
         servers.append((name="S", server=s))
-        s2 = ssh.Server(listen_cap, "127.0.0.1", u16(0), on_s2_listen, on_s2_close,
-                        on_session, on_auth, on_channel_open)
+        s2 = ssh.Server(listen_cap, "127.0.0.1", u16(0), s2_listened, s2_closed,
+                        session_started, auth_requested, channel_requested)
         servers.append((name="S2", server=s2))
-        listener = net.TCPListener(listen_cap, "127.0.0.1", 0, on_tcp_listen, on_tcp_accept)
-        pipe_listener = sshpipe.SshPipeListener(listen_cap, "127.0.0.1", 0, on_pipe_listen,
-                                                on_pipe_accept, pipe_auth, subsystem="test")
+        listener = net.TCPListener(listen_cap, "127.0.0.1", 0, tcp_listened, tcp_accepted)
+        pipe_listener = sshpipe.SshPipeListener(listen_cap, "127.0.0.1", 0, pipe_listened,
+                                                pipe_accepted, pipe_auth, subsystem="test")
         after 0.2: tick()

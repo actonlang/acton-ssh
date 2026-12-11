@@ -19,7 +19,7 @@ actor main(env):
         print("FAIL:", msg)
         env.exit(1)
 
-    def on_listen(s: ssh.Server, err: ?str):
+    def listened(s: ssh.Server, err: ?str):
         if err is not None:
             fail("listen: " + err)
             return
@@ -28,20 +28,20 @@ actor main(env):
             net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
             "127.0.0.1",
             "bench",
-            on_connect,
-            on_client_close,
-            on_hostkey,
+            connected,
+            client_closed,
+            hostkey_received,
             password="bench",
             port=port,
         )
 
-    def on_server_close(s: ssh.Server, reason: str):
+    def server_closed(s: ssh.Server, reason: str):
         pass
 
-    def on_session(sess: ssh.ServerSession):
+    def session_started(sess: ssh.ServerSession):
         pass
 
-    def on_auth(sess: ssh.ServerSession, req: ssh.AuthRequest):
+    def auth_requested(sess: ssh.ServerSession, req: ssh.AuthRequest):
         sess.accept_auth()
 
     def srv_on_data(ch: ssh.ServerChannel, data: ?bytes):
@@ -57,23 +57,23 @@ actor main(env):
     def srv_on_close(ch: ssh.ServerChannel, reason: str):
         pass
 
-    def on_channel_open(sess: ssh.ServerSession):
+    def channel_requested(sess: ssh.ServerSession):
         sess.accept_channel(ssh.ServerChannel(sess, srv_on_data, srv_on_stderr, srv_on_close))
 
-    def on_exec(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
+    def exec_requested(sess: ssh.ServerSession, ch: ssh.ServerChannel, cmd: str):
         ch.accept_request()
 
-    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+    def hostkey_received(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
         c.accept_hostkey()
 
-    def on_connect(c: ssh.Client, err: ?Exception):
+    def connected(c: ssh.Client, err: ?Exception):
         if err is not None:
             fail("connect: " + str(err))
             return
         t_connect = time.monotonic()
         ssh.Channel(c, ch_open, ch_out, ch_err, ch_exit, ch_close)
 
-    def on_client_close(c: ssh.Client, reason: str):
+    def client_closed(c: ssh.Client, reason: str):
         pass
 
     def ch_open(ch: ssh.Channel, err: ?str):
@@ -122,10 +122,10 @@ actor main(env):
             net.TCPListenCap(net.TCPCap(net.NetCap(env.cap))),
             "127.0.0.1",
             u16(0),
-            on_listen,
-            on_server_close,
-            on_session,
-            on_auth,
-            on_channel_open,
-            on_exec,
+            listened,
+            server_closed,
+            session_started,
+            auth_requested,
+            channel_requested,
+            exec_requested,
         )
