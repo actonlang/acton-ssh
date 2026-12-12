@@ -14,8 +14,6 @@ timing), so callers try up to three times. From test/rts_db/test_db_restore.act
 of Acton.
 """
 
-import std.random
-
 # The ports of the database are a chunk in 10000-30000, below the ephemeral
 # ports of Linux and many other systems, so that tests can run at the same
 # time.
@@ -191,7 +189,7 @@ actor main(env: Env):
 
         # A random base port between PORT_CHUNK_MIN and PORT_CHUNK_MAX, in
         # steps of PORT_CHUNK_SIZE
-        port_chunk = std.random.randint(int(PORT_CHUNK_MIN/PORT_CHUNK_SIZE), int(PORT_CHUNK_MAX/PORT_CHUNK_SIZE)) * PORT_CHUNK_SIZE
+        port_chunk = env.random.between(int(PORT_CHUNK_MIN/PORT_CHUNK_SIZE), int(PORT_CHUNK_MAX/PORT_CHUNK_SIZE)) * PORT_CHUNK_SIZE
 
         t = Tester(env, actondb, app, verbose, port_chunk)
 
