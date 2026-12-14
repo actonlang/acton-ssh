@@ -4,12 +4,13 @@
     .fingerprint = 0xda35516053c953ab,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        // The acton-0.12.2 branch of actonlang/libssh: the libssh 0.12.2
-        // release with Acton's commits on top. This wrapper owns the Zig
-        // build configuration.
+        // The non_blocking_sftp_0.12.2 branch of actonlang/libssh: the
+        // acton-0.12.2 branch (the libssh 0.12.2 release with Acton's
+        // commits on top) plus the non-blocking SFTP client that Sftp needs.
+        // This wrapper owns the Zig build configuration.
         .libssh_upstream = .{
-            .url = "https://github.com/actonlang/libssh/archive/939821b3100c5339dcfbee75ff34a65185ee908e.tar.gz",
-            .hash = "N-V-__8AAHCBYQB4wyKmK0gyopi8YKWGl9yhcD69u8T72Htz",
+            .url = "https://github.com/actonlang/libssh/archive/5e8420a3db6723b1920650d1dd132daf1ddf29a1.tar.gz",
+            .hash = "N-V-__8AAJM1YwAMXq6ZBVfhOTDVFCofidpQ97Xfycs8QAzI",
             .lazy = false,
         },
         // No mbedtls dependency here: libssh compiles against the toolchain's

@@ -16,6 +16,10 @@ Acton server, to OpenSSH `sshd`, or be driven by the OpenSSH `ssh` client.
 - **Channels**: `exec`, `shell` (with optional PTY), and `subsystem` requests;
   stdout/stderr streaming; EOF, exit status, and close with a defined callback
   ordering. `RunCommand` is a convenience wrapper that buffers output.
+- **SFTP**: `Sftp` runs libssh's SFTP client in non-blocking mode on a
+  Client's connection: put/get (pipelined), stat/lstat, listdir, mkdir,
+  rmdir, remove, rename and realpath, with any number of sessions per
+  connection working at the same time.
 - **Server**: password and public-key auth callbacks, `exec`/`subsystem`/`shell`
   dispatch (a shell gets the client's terminal type and size), per-channel
   data streaming, ephemeral-port binding, multiple
@@ -36,9 +40,12 @@ Acton server, to OpenSSH `sshd`, or be driven by the OpenSSH `ssh` client.
 
 This package builds libssh with the Zig wrapper in [`deps/libssh`](deps/libssh).
 The source is the
-[`acton-0.12.2`](https://github.com/actonlang/libssh/tree/acton-0.12.2) branch
-of our actonlang/libssh fork. The fork is based on the libssh 0.12.2 release,
-with our patches for default identites, etc added.
+[`non_blocking_sftp_0.12.2`](https://github.com/actonlang/libssh/tree/non_blocking_sftp_0.12.2)
+branch of our actonlang/libssh fork. It is the
+[`acton-0.12.2`](https://github.com/actonlang/libssh/tree/acton-0.12.2) branch,
+which is based on the libssh 0.12.2 release with our patches for default
+identities, etc added, plus a non-blocking mode for libssh's SFTP client
+(`sftp_set_blocking()`), which `Sftp` uses.
 libuv supplies readiness notifications and the binding advances libssh
 through its public nonblocking `ssh_event` API. The dependency is declared in
 [`Build.act`](Build.act).
@@ -271,6 +278,22 @@ the server generates an ephemeral in-memory key using `host_key_type` and
   it must fit in the client's `max_write_buffer` (0 for no limit).
   `on_progress(op, n)` reports the bytes of `data` sent so far each time
   that number grows, before `on_done`.
+- **`Sftp(client, on_open, on_close, max_inflight=16, chunk_size=65536)`** —
+  an SFTP session on a channel of `client`: `put(remote, data, on_done,
+  mode=0o644)`, `get(remote, on_data, on_done)`, `stat`/`lstat(remote,
+  on_done)` (an `SftpAttributes`), `listdir(remote, on_done)` (a
+  `list[SftpAttributes]` without `.` and `..`), `mkdir(remote, on_done,
+  mode=0o755)`, `rmdir`, `remove`, `rename(remote, new_remote, on_done)`,
+  `realpath`, `close()`. It runs libssh's SFTP client in non-blocking mode on
+  the Client's event loop, so no call waits for the network. Operations may
+  be called before `on_open`, run one at a time in call order and report
+  once through `on_done(sftp, ..., err?)`; for more at the same time, open
+  more sessions. `put` and `get` keep up to `max_inflight` requests of
+  `chunk_size` bytes in flight. A status the server reports (no such file,
+  permission denied, ...) fails only its operation, with the SFTP status in
+  the message; a broken session fails its pending operations and reports
+  `on_close`. `sftp_stats()` returns counters of the SFTP driver, among them
+  the longest time a session held its Client's worker thread.
 - **`Server(cap, host, port, on_listen, on_close, on_session, on_auth,
   on_channel_open, on_exec?, on_subsystem?, on_session_close?, on_shell?, ...)`** —
   `close()`, `bound_port()` (use `port=0` for an ephemeral port). Tunables
@@ -314,7 +337,26 @@ The interop tests (`src/test_interop.act`) spawn the host's OpenSSH tools
 (`ssh` >= 8.4, `sshd`, `ssh-keygen`), so they are gated on the `openssh` tag
 and skipped by default. So are the SCP tests (`src/test_scp.act`), which also
 need `scp`. The progress tests of `ScpPut` (`src/test_scp_progress.act`) run
-by default, against an in-process server that plays the remote `scp`.
+by default, against an in-process server that plays the remote `scp`. The
+SFTP tests (`src/test_sftp_nonblocking.act`) run against a spawned `sshd`
+with `internal-sftp` under the same tag; the two that need no `sshd` (a
+refused connect, a refused subsystem) run by default.
+
+`src/sftp_concurrency.act` is a load test of concurrent `Sftp` sessions,
+against an `sshd` of its own (`local`) or a real server (`remote HOST USER
+DIR`): `--connections` Clients with `--sessions` sessions each, every
+session putting, checking, getting and removing `--files` files of
+`--size` bytes. It prints the time and latency of each kind of operation,
+`sftp_stats()` and how late a 10 ms timer fired at worst; with
+`--rts-wthreads 1` the timer shares the thread of the Clients:
+
+```sh
+./out/bin/sftp_concurrency --rts-wthreads 1 --connections 4 --sessions 8 local
+```
+
+Plain `acton build` is a debug build, in which mbedtls's ChaCha20 (the
+default cipher) moves about 20 MB/s; measure throughput after
+`acton build --fast`.
 
 `src/bench_echo.act` measures echo throughput; `src/soak.act` runs many
 connect→exec→close cycles for leak checking. `src/fanout.act` runs such
