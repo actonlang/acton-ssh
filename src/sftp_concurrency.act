@@ -1,0 +1,753 @@
+"""sftp_concurrency: load test of concurrent non-blocking SFTP (ssh.Sftp).
+
+Build:  acton build
+Run:    ./out/bin/sftp_concurrency [OPTIONS] local
+        ./out/bin/sftp_concurrency [OPTIONS] remote HOST USER REMOTE_DIR
+
+--help lists the options.
+
+Opens --connections Clients and, on each, --sessions Sftp sessions at the
+same time. Each session works in a directory of its own under REMOTE_DIR,
+<REMOTE_DIR>/sftp-c<connection>-s<session>, with --files files of --size
+bytes, and runs this sequence, issuing each step's operations all at once so
+they queue on the session:
+
+    mkdir                      (issued before the session is open)
+    put x K, stat x K          (stat checks the size of each file put)
+    listdir                    (checks the names and sizes)
+    get x K                    (checks the bytes)
+    rename x K, remove x K, rmdir
+
+Every file has its own content (numbered 1 KiB blocks tagged with the
+file's name), so a byte from the wrong place, the wrong file or the wrong
+session is noticed.
+
+`local` runs its own sshd (OpenSSH, with internal-sftp) as the current user
+on 127.0.0.1, in a temporary directory that it removes at the end. It needs
+`sshd` and `ssh-keygen`. `remote` logs in with --password, or with the
+private key in --key (default ~/.ssh/id_ed25519).
+
+At the end it prints:
+  - the time, the bytes moved and the throughput
+  - per operation: how many, and the average and longest time from the call
+    to on_done (time spent queued behind the session's other operations
+    included)
+  - ssh.sftp_stats(): how many times the event loop ran an Sftp session,
+    how many of the libssh calls returned without an answer (SSH_AGAIN) and
+    the longest such run. A blocking SFTP call would show up here as a run
+    as long as a round trip to the server.
+  - how late a 10 ms timer fired at worst while the test ran. Run with
+    `--rts-wthreads 1` to put the timer on the thread of the Clients: it is
+    then late by as much as libssh ever held the thread.
+
+The exit code is 0 when every operation succeeded and every check passed.
+
+Examples:
+  ./out/bin/sftp_concurrency local
+  ./out/bin/sftp_concurrency --connections 4 --sessions 8 --files 8 --size 262144 local
+  ./out/bin/sftp_concurrency --rts-wthreads 1 --sessions 16 local
+  ./out/bin/sftp_concurrency --password secret remote 192.168.1.1 root /tmp
+
+A server limits the sessions on one connection: OpenSSH's MaxSessions is 10
+by default (`local` sets it to 1000). Past it, sessions fail to open with
+"SFTP channel" errors.
+"""
+
+import std.argparse
+import std.random
+import file
+import net
+import time
+import lib as ssh
+
+
+def _ms(ns: int) -> str:
+    """ns as milliseconds with one decimal"""
+    tenths = ns // 100000
+    return str(tenths // 10) + "." + str(tenths % 10)
+
+
+def _rate(nbytes: int, ns: int) -> str:
+    """nbytes over ns as MB/s with one decimal"""
+    if ns <= 0:
+        return "-"
+    tenths = nbytes * 10000 // ns
+    return str(tenths // 10) + "." + str(tenths % 10)
+
+
+def _pad(s: str, width: int) -> str:
+    if len(s) >= width:
+        return s
+    return s + " " * (width - len(s))
+
+
+def _lpad(s: str, width: int) -> str:
+    if len(s) >= width:
+        return s
+    return " " * (width - len(s)) + s
+
+
+_FILLER = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" * 17
+
+
+def _file_data(tag: str, size: int) -> bytes:
+    """size bytes of 1 KiB blocks, each starting with tag and its number"""
+    parts = []
+    total = 0
+    n = 0
+    while total < size:
+        head = tag + " block " + str(n) + " "
+        line = head + _FILLER[:1023 - len(head)] + "\n"
+        parts.append(line)
+        total += len(line)
+        n += 1
+    data = "".join(parts).encode()
+    return data[:size]
+
+
+class OpTime():
+    """How long one operation took, from the call to on_done"""
+    op: str
+    ns: int
+
+    def __init__(self, op: str, ns: int):
+        self.op = op
+        self.ns = ns
+
+
+actor _Cmd(process: EnvProcess,
+           cmd: list[str],
+           on_done: action(int, bytes, bytes) -> None,
+           on_fail: action(str) -> None):
+    """Run one short-lived command to completion, buffering its output.
+    Reports once the process has exited and both its outputs have ended:
+    the exit can be reported before the last output arrives."""
+    var out_buf = b""
+    var err_buf = b""
+    var out_done = False
+    var err_done = False
+    var exited = False
+    var code = 0
+
+    def _check():
+        if out_done and err_done and exited:
+            on_done(code, out_buf, err_buf)
+
+    def _out(p: Process, data: ?bytes):
+        if data is not None:
+            out_buf += data
+        else:
+            out_done = True
+            _check()
+
+    def _err(p: Process, data: ?bytes):
+        if data is not None:
+            err_buf += data
+        else:
+            err_done = True
+            _check()
+
+    def _exit(p: Process, exit_code: int, term_signal: int):
+        exited = True
+        code = exit_code
+        _check()
+
+    def _error(p: Process, error: str):
+        on_fail(" ".join(cmd) + ": " + error)
+
+    def __startup__():
+        _p = process.spawn(cmd, _out, _err, _exit, _error)
+        _p.done_writing()
+
+
+actor _LocalSshd(env: Env,
+                 on_ready: action(str, int, str, bytes, ?str) -> None):
+    """An OpenSSH sshd as the current user on 127.0.0.1, in a new temporary
+    directory, with internal-sftp and a generated client key. Reports
+    on_ready(tmpdir, port, user, private_key, None), or an error last."""
+    fs = file.FS(file.FileCap(env.cap))
+    process = env.process
+
+    var tmp = ""
+    var sshd_path = ""
+    var port = 0
+    var user = ""
+    var proc: ?Process = None
+    var started = False
+    var reported = False
+    var stderr_buf = b""
+
+    def fail(msg: str):
+        if not reported:
+            reported = True
+            on_ready(tmp, 0, "", b"", msg)
+
+    def config_path() -> str:
+        return tmp + "/sshd_config"
+
+    def config_lines() -> list[str]:
+        return ["Port " + str(port),
+                "ListenAddress 127.0.0.1",
+                "HostKey " + tmp + "/host_ed25519",
+                "PidFile " + tmp + "/sshd.pid",
+                "AuthorizedKeysFile " + tmp + "/authorized_keys",
+                "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no",
+                "PubkeyAuthentication yes",
+                "StrictModes no",
+                "Subsystem sftp internal-sftp",
+                "MaxSessions 1000",
+                "MaxStartups 200",
+                "UsePAM no",
+                "LogLevel ERROR"]
+
+    def write_config(lines: list[str], cont: action() -> None):
+        wf = file.WriteFile(file.WriteFileCap(file.FileCap(env.cap)), config_path())
+        await async wf.write(("\n".join(lines) + "\n").encode())
+        await async wf.close()
+        cont()
+
+    def setup():
+        tmp = await async fs.mktmpdir("sftp-concurrency")
+        port = std.random.randint(20000, 39999)
+        _Cmd(process,
+             ["/bin/sh", "-c",
+              "command -v sshd 2>/dev/null || (test -x /usr/sbin/sshd && echo /usr/sbin/sshd)"],
+             resolved, fail)
+
+    def resolved(code: int, out: bytes, err: bytes):
+        sshd_path = out.decode().strip(None)
+        if code != 0 or len(sshd_path) == 0:
+            fail("sshd not found")
+            return
+        _Cmd(process, ["id", "-un"], user_done, fail)
+
+    def user_done(code: int, out: bytes, err: bytes):
+        if code != 0:
+            fail("id -un failed")
+            return
+        user = out.decode().strip(None)
+        _Cmd(process, ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", tmp + "/host_ed25519"],
+             hostkey_done, fail)
+
+    def hostkey_done(code: int, out: bytes, err: bytes):
+        if code != 0:
+            fail("host keygen failed: " + err.decode())
+            return
+        _Cmd(process, ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", tmp + "/client_ed25519"],
+             clientkey_done, fail)
+
+    def clientkey_done(code: int, out: bytes, err: bytes):
+        if code != 0:
+            fail("client keygen failed: " + err.decode())
+            return
+        await async fs.copyfile(tmp + "/client_ed25519.pub", tmp + "/authorized_keys")
+        await async fs.mkdir(tmp + "/remote")
+        write_config(config_lines(), check_config)
+
+    def check_config():
+        _Cmd(process, [sshd_path, "-t", "-f", config_path()], config_checked, fail)
+
+    def config_checked(code: int, out: bytes, err: bytes):
+        if code != 0:
+            # UsePAM is illegal on some platforms when not root; retry without
+            lines = []
+            for l in config_lines():
+                if not l.startswith("UsePAM"):
+                    lines.append(l)
+            write_config(lines, start)
+        else:
+            start()
+
+    def sshd_out(p: Process, data: ?bytes):
+        pass
+
+    def sshd_err(p: Process, data: ?bytes):
+        if data is not None:
+            stderr_buf += data
+
+    def sshd_exit(p: Process, exit_code: int, term_signal: int):
+        proc = None
+        if not started:
+            fail("sshd exited: " + stderr_buf.decode())
+
+    def sshd_error(p: Process, error: str):
+        fail("cannot spawn sshd: " + error)
+
+    def start():
+        proc = process.spawn([sshd_path, "-D", "-e", "-f", config_path()],
+                             sshd_out, sshd_err, sshd_exit, sshd_error)
+        after 1.0: ready()
+
+    def ready():
+        if reported:
+            return
+        started = True
+        reader = file.ReadFile(file.ReadFileCap(file.FileCap(env.cap)), tmp + "/client_ed25519")
+        key = await async reader.read()
+        await async reader.close()
+        reported = True
+        on_ready(tmp, port, user, key, None)
+
+    action def stderr_text() -> str:
+        return stderr_buf.decode()
+
+    action def stop() -> None:
+        p = proc
+        if p is not None:
+            p.signal(15)
+            proc = None
+        if tmp != "":
+            await async fs.rmtree(tmp)
+
+    def __startup__():
+        after 0: setup()
+
+
+actor _Ticker(interval: float):
+    """A timer every interval seconds, recording how late it fires"""
+    var max_late_ns = 0
+    var ticks = 0
+    var running = True
+    var expected = 0
+
+    def tick():
+        if not running:
+            return
+        now = time.monotonic_ns()
+        late = now - expected
+        if late > max_late_ns:
+            max_late_ns = late
+        ticks += 1
+        expected = now + int(interval * 1000000000.0)
+        after interval: tick()
+
+    action def stop() -> (int, int):
+        running = False
+        return (ticks, max_late_ns)
+
+    def __startup__():
+        expected = time.monotonic_ns() + int(interval * 1000000000.0)
+        after interval: tick()
+
+
+actor _Session(client: ssh.Client,
+               name: str,
+               dir: str,
+               datas: list[bytes],
+               max_inflight: int,
+               chunk_size: int,
+               on_done: action(str, list[str], list[OpTime], int, int) -> None):
+    """One Sftp session of the load test, see the module docstring. Reports
+    on_done(name, errors, times, bytes put, bytes got) once."""
+    files = len(datas)
+    var errors: list[str] = []
+    var times: list[OpTime] = []
+    var got: list[list[bytes]] = []
+    var pending = 0
+    var finished = False
+    var bytes_up = 0
+    var bytes_down = 0
+    var sftp: ?ssh.Sftp = None
+    var t_open = 0
+
+    def path(k: int) -> str:
+        return dir + "/f" + str(k)
+
+    def record(op: str, start: int):
+        times.append(OpTime(op, time.monotonic_ns() - start))
+
+    def error(msg: str):
+        errors.append(name + ": " + msg)
+
+    def finish():
+        if finished:
+            return
+        finished = True
+        s = sftp
+        if s is not None:
+            s.close()
+        on_done(name, errors, times, bytes_up, bytes_down)
+
+    def on_open(s: ssh.Sftp, err: ?str):
+        record("open", t_open)
+        if err is not None:
+            error("open: " + err)
+            finish()
+
+    def on_close(s: ssh.Sftp, reason: str):
+        if not finished:
+            error("session closed: " + reason)
+            finish()
+
+    # --- mkdir, then put and stat every file
+
+    def mkdir_done(start: int) -> action(ssh.Sftp, ?str) -> None:
+        def cb(s: ssh.Sftp, err: ?str):
+            record("mkdir", start)
+            if err is not None:
+                error(err)
+                finish()
+                return
+            pending = 2 * files
+            for k in range(files):
+                put(s, k)
+            if files == 0:
+                list_files(s)
+        return cb
+
+    def put(s: ssh.Sftp, k: int):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, err: ?str):
+            record("put", start)
+            if err is not None:
+                error(err)
+            else:
+                bytes_up += len(datas[k])
+            stat(s, k)
+        s.put(path(k), datas[k], cb)
+
+    def stat(s: ssh.Sftp, k: int):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, attrs: ?ssh.SftpAttributes, err: ?str):
+            record("stat", start)
+            if attrs is not None:
+                if attrs.size != len(datas[k]):
+                    error("stat " + path(k) + ": size " + str(attrs.size) + ", want " + str(len(datas[k])))
+            else:
+                error(str(err))
+            # put and stat of every file done
+            pending -= 2
+            if pending == 0:
+                if len(errors) > 0:
+                    finish()
+                else:
+                    list_files(s)
+        s.stat(path(k), cb)
+
+    # --- listdir
+
+    def list_files(s: ssh.Sftp):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, entries: list[ssh.SftpAttributes], err: ?str):
+            record("listdir", start)
+            if err is not None:
+                error(err)
+                finish()
+                return
+            if len(entries) != files:
+                error("listdir " + dir + ": " + str(len(entries)) + " entries, want " + str(files))
+            for e in entries:
+                ok = False
+                for k in range(files):
+                    if e.name == "f" + str(k) and e.size == len(datas[k]) and e.kind == "file":
+                        ok = True
+                if not ok:
+                    error("listdir " + dir + ": unexpected entry " + e.name + " (" + e.kind + ", " + str(e.size) + " bytes)")
+            if len(errors) > 0:
+                finish()
+                return
+            pending = files
+            for k in range(files):
+                get(s, k)
+            if files == 0:
+                remove_dir(s)
+        s.listdir(dir, cb)
+
+    # --- get every file, then rename and remove it
+
+    def get(s: ssh.Sftp, k: int):
+        start = time.monotonic_ns()
+        def data_cb(s: ssh.Sftp, chunk: bytes):
+            got[k].append(chunk)
+        def cb(s: ssh.Sftp, err: ?str):
+            record("get", start)
+            if err is not None:
+                error(err)
+                file_done(s)
+                return
+            data = b"".join(got[k])
+            got[k] = []
+            bytes_down += len(data)
+            if data != datas[k]:
+                error("get " + path(k) + ": " + str(len(data)) + " bytes differ from the " +
+                      str(len(datas[k])) + " put")
+            rename(s, k)
+        s.get(path(k), data_cb, cb)
+
+    def rename(s: ssh.Sftp, k: int):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, err: ?str):
+            record("rename", start)
+            if err is not None:
+                error(err)
+                file_done(s)
+            else:
+                remove(s, k)
+        s.rename(path(k), path(k) + ".moved", cb)
+
+    def remove(s: ssh.Sftp, k: int):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, err: ?str):
+            record("remove", start)
+            if err is not None:
+                error(err)
+            file_done(s)
+        s.remove(path(k) + ".moved", cb)
+
+    def file_done(s: ssh.Sftp):
+        pending -= 1
+        if pending == 0:
+            if len(errors) > 0:
+                finish()
+            else:
+                remove_dir(s)
+
+    def remove_dir(s: ssh.Sftp):
+        start = time.monotonic_ns()
+        def cb(s: ssh.Sftp, err: ?str):
+            record("rmdir", start)
+            if err is not None:
+                error(err)
+            finish()
+        s.rmdir(dir, cb)
+
+    def __startup__():
+        for k in range(files):
+            got.append([])
+        t_open = time.monotonic_ns()
+        s = ssh.Sftp(client, on_open, on_close, max_inflight=max_inflight, chunk_size=chunk_size)
+        sftp = s
+        # Queued before the session is open; it runs once it is
+        s.mkdir(dir, mkdir_done(time.monotonic_ns()))
+
+
+actor main(env: Env):
+    var connections = 1
+    var sessions = 4
+    var files = 4
+    var size = 1048576
+    var inflight = 16
+    var chunk = 65536
+    var host = "127.0.0.1"
+    var port = 22
+    var user = ""
+    var remote_dir = ""
+    var password: ?str = None
+    var private_keys: ?list[ssh.PrivateKey] = None
+    var transport: ?ssh.TransportConfig = None
+    var cipher_name = "default"
+    var sshd: ?_LocalSshd = None
+    var ticker: ?_Ticker = None
+    var clients: list[ssh.Client] = []
+    var sessions_left = 0
+    var t0 = 0
+    var errors: list[str] = []
+    var times: list[OpTime] = []
+    var bytes_up = 0
+    var bytes_down = 0
+    var exiting = False
+
+    def finish(code: int):
+        if exiting:
+            return
+        exiting = True
+        for c in clients:
+            c.close()
+        sd = sshd
+        if sd is not None:
+            await async sd.stop()
+        env.exit(code)
+
+    def on_hostkey(c: ssh.Client, state: str, info: ssh.HostKeyInfo):
+        # A load test, not a secure client: any host key is accepted
+        c.accept_hostkey()
+
+    def on_connect(c: ssh.Client, err: ?Exception):
+        if err is not None:
+            # The sessions on c report it as well, through on_open
+            print("connect error:", str(err), err=True)
+
+    def on_client_close(c: ssh.Client, reason: str):
+        pass
+
+    def run():
+        print("sftp_concurrency: {connections} connections x {sessions} sessions x {files} files of {size} bytes; " +
+              "{inflight} requests of up to {chunk} bytes in flight per transfer; cipher {cipher_name}")
+        # The data first, so that building it does not count
+        datas: list[list[bytes]] = []
+        for i in range(connections):
+            for j in range(sessions):
+                name = "sftp-c" + str(i) + "-s" + str(j)
+                fs = []
+                for k in range(files):
+                    fs.append(_file_data(name + "/f" + str(k), size))
+                datas.append(fs)
+        ticker = _Ticker(0.01)
+        sessions_left = connections * sessions
+        t0 = time.monotonic_ns()
+        for i in range(connections):
+            c = ssh.Client(net.TCPConnectCap(net.TCPCap(net.NetCap(env.cap))),
+                           host, user, on_connect, on_client_close, on_hostkey,
+                           password=password, private_keys=private_keys, port=u16(port),
+                           transport=transport, connect_timeout=30.0, auth_timeout=30.0)
+            clients.append(c)
+            # The sessions are created at once, before the Client connects
+            for j in range(sessions):
+                name = "sftp-c" + str(i) + "-s" + str(j)
+                _Session(c, name, remote_dir + "/" + name, datas[i * sessions + j], inflight, chunk, session_done)
+        if sessions_left == 0:
+            report()
+
+    def session_done(name: str, errs: list[str], ts: list[OpTime], up: int, down: int):
+        errors.extend(errs)
+        times.extend(ts)
+        bytes_up += up
+        bytes_down += down
+        sessions_left -= 1
+        if sessions_left == 0:
+            report()
+
+    def report():
+        wall = time.monotonic_ns() - t0
+        ticks = 0
+        late = 0
+        tk = ticker
+        if tk is not None:
+            ticks, late = tk.stop()
+        stats = ssh.sftp_stats()
+        print("  wall time     ", _ms(wall), "ms")
+        print("  uploaded      ", bytes_up, "bytes,", _rate(bytes_up, wall), "MB/s")
+        print("  downloaded    ", bytes_down, "bytes,", _rate(bytes_down, wall), "MB/s")
+        print("  " + _pad("operation", 10) + _lpad("count", 8) + _lpad("avg ms", 12) + _lpad("max ms", 12))
+        for op in ["open", "mkdir", "put", "stat", "listdir", "get", "rename", "remove", "rmdir"]:
+            count = 0
+            total = 0
+            longest = 0
+            for t in times:
+                if t.op == op:
+                    count += 1
+                    total += t.ns
+                    if t.ns > longest:
+                        longest = t.ns
+            if count > 0:
+                print("  " + _pad(op, 10) + _lpad(str(count), 8) + _lpad(_ms(total // count), 12) + _lpad(_ms(longest), 12))
+        avg_step_us = stats.total_step_ns // stats.steps // 1000 if stats.steps > 0 else 0
+        print("  sftp_stats:    {stats.steps} session runs, {stats.again} libssh calls returned SSH_AGAIN; " +
+              "run avg {avg_step_us} us, longest {stats.max_step_ns // 1000} us")
+        print("  event loop:    {ticks} timer ticks of 10 ms, latest by " + _ms(late) + " ms")
+        if len(errors) > 0:
+            print("  errors:        " + str(len(errors)), err=True)
+            shown = 0
+            for e in errors:
+                if shown < 20:
+                    print("    " + e, err=True)
+                shown += 1
+            if len(errors) > 20:
+                print("    ...", err=True)
+            finish(1)
+        else:
+            print("  errors:        0")
+            finish(0)
+
+    def on_timeout():
+        if exiting:
+            return
+        print("timeout: " + str(sessions_left) + " of " + str(connections * sessions) + " sessions not done", err=True)
+        for e in errors:
+            print("    " + e, err=True)
+        sd = sshd
+        if sd is not None:
+            print("sshd stderr: " + sd.stderr_text(), err=True)
+        finish(1)
+
+    def local_ready(tmp: str, p: int, u: str, key: bytes, err: ?str):
+        if err is not None:
+            print("local sshd: " + err, err=True)
+            finish(2)
+            return
+        port = p
+        user = u
+        remote_dir = tmp + "/remote"
+        private_keys = [ssh.PrivateKey(key)]
+        run()
+
+    def options(args: std.argparse.Args):
+        connections = args.get_int("connections")
+        sessions = args.get_int("sessions")
+        files = args.get_int("files")
+        size = args.get_int("size")
+        inflight = args.get_int("inflight")
+        chunk = args.get_int("chunk")
+        port = args.get_int("port")
+        if "cipher" in args.options:
+            cipher_name = args.get_str("cipher")
+            transport = ssh.TransportConfig(ciphers=[ssh.Cipher(cipher_name)],
+                                            compression_algorithms=[ssh.compression.none])
+        after float(args.get_int("timeout")): on_timeout()
+
+    def cmd_local(args: std.argparse.Args):
+        options(args)
+        sshd = _LocalSshd(env, local_ready)
+
+    def cmd_remote(args: std.argparse.Args):
+        options(args)
+        host = args.get_str("host")
+        user = args.get_str("user")
+        remote_dir = args.get_str("remote_dir")
+        if "password" in args.options:
+            password = args.get_str("password")
+        else:
+            key_file: ?str = None
+            if "key" in args.options:
+                key_file = args.get_str("key")
+            else:
+                home = env.vars.getenv("HOME")
+                if home is not None:
+                    key_file = home + "/.ssh/id_ed25519"
+            kf = key_file
+            if kf is not None:
+                reader = file.ReadFile(file.ReadFileCap(file.FileCap(env.cap)), kf)
+                key_bytes = await async reader.read()
+                await async reader.close()
+                private_keys = [ssh.PrivateKey(key_bytes)]
+        run()
+
+    def _parse_args() -> std.argparse.Args:
+        p = std.argparse.Parser()
+        p.add_option("connections", "int", default=1, help="Clients (SSH connections) (default 1)")
+        p.add_option("sessions", "int", default=4, help="Sftp sessions on each connection (default 4)")
+        p.add_option("files", "int", default=4, help="Files each session puts and gets (default 4)")
+        p.add_option("size", "int", default=1048576, help="Bytes in each file (default 1048576)")
+        p.add_option("inflight", "int", default=16, help="Requests in flight per transfer, Sftp max_inflight (default 16)")
+        p.add_option("chunk", "int", default=65536, help="Bytes per request, Sftp chunk_size (default 65536)")
+        p.add_option("cipher", "str", help="Use only this cipher, e.g. aes256-gcm@openssh.com, aes128-ctr, chacha20-poly1305@openssh.com (default: libssh's list)")
+        p.add_option("timeout", "int", default=300, help="Give up after this many seconds (default 300)")
+        p.add_option("port", "int", default=22, help="remote: SSH server port (default 22)")
+        p.add_option("password", "str", help="remote: log in with this password")
+        p.add_option("key", "str", help="remote: without --password, log in with this private key file (default ~/.ssh/id_ed25519)")
+        p.add_cmd("local", "Test against an sshd of its own on 127.0.0.1", cmd_local)
+        remote_cmd = p.add_cmd("remote", "Test against an SSH server", cmd_remote)
+        remote_cmd.add_arg("host", "SSH server")
+        remote_cmd.add_arg("user", "User name")
+        remote_cmd.add_arg("remote_dir", "Existing directory to work in")
+        return p.parse(env.argv)
+
+    def start():
+        try:
+            args = _parse_args()
+            cmd = args.cmd
+            if cmd is not None:
+                cmd(args)
+            else:
+                print("give a command, local or remote; --help shows the usage", err=True)
+                env.exit(2)
+        except std.argparse.PrintUsage as exc:
+            print(exc.error_message)
+            env.exit(0)
+        except std.argparse.ArgumentError as exc:
+            print(exc.error_message, err=True)
+            env.exit(2)
+
+    def __startup__():
+        after 0: start()

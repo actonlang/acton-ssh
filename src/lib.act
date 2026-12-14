@@ -10,6 +10,9 @@ and integrated with Acton's libuv loop. The main actors are:
 - ScpPut / ScpGet: upload bytes to, or download, one remote file over SCP on
   an exec channel of a Client; each reports once through on_done(err).
   ScpPut can also report the bytes sent so far through on_progress(n).
+- Sftp: an SFTP session on a channel of a Client, run by libssh's SFTP
+  client in non-blocking mode on the Client's event loop; put, get, stat,
+  listdir, mkdir, ... each report once through on_done.
 - Server: listens for incoming connections and creates ServerSession actors.
 - ServerSession: per-connection state; emits on_auth(AuthRequest),
   on_channel_open, and optional on_exec/on_subsystem/on_shell.
@@ -676,6 +679,72 @@ class PtyRequest():
         self.height_px = height_px
 
 
+class SftpAttributes():
+    """Attributes of a remote file, as an SFTP server reports them.
+
+    name is the entry's name for Sftp.listdir and the path asked about for
+    Sftp.stat and Sftp.lstat. kind is "file", "dir", "symlink", "special" or
+    "unknown". permissions holds the type and mode bits as in st_mode
+    (0o100644 for a regular file with mode 0644). atime and mtime are
+    seconds since the epoch. A field that the server did not send is 0.
+    """
+    name: str
+    kind: str
+    size: int
+    permissions: int
+    uid: int
+    gid: int
+    atime: int
+    mtime: int
+
+    def __init__(self, name: str, kind: str, size: int, permissions: int,
+                 uid: int, gid: int, atime: int, mtime: int):
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.permissions = permissions
+        self.uid = uid
+        self.gid = gid
+        self.atime = atime
+        self.mtime = mtime
+
+
+class SftpStats():
+    """Counters of the SFTP driver of this process, for every Sftp.
+
+    steps counts the steps of the SFTP sessions: each time a Client drives
+    one, it makes libssh SFTP calls until they would have to wait. again
+    counts the libssh SFTP calls that returned instead of waiting (SSH_AGAIN,
+    or NULL while sftp_is_pending()). max_step_ns is the longest single
+    step and total_step_ns all of them, in nanoseconds of the worker thread.
+    A step never waits for the network, so max_step_ns shows how long one
+    SFTP session can hold up its Client's worker thread.
+    """
+    steps: int
+    again: int
+    max_step_ns: int
+    total_step_ns: int
+
+    def __init__(self, steps: int, again: int, max_step_ns: int, total_step_ns: int):
+        self.steps = steps
+        self.again = again
+        self.max_step_ns = max_step_ns
+        self.total_step_ns = total_step_ns
+
+
+mut def sftp_stats() -> SftpStats:
+    """The counters of the SFTP driver so far, see SftpStats"""
+    NotImplemented
+
+
+# The operations of Sftp that report only an error, as Client.sftp_simple
+# passes them to the native code: keep in sync with SFTP_OP_* in lib.ext.c.
+_SFTP_OP_MKDIR = 1
+_SFTP_OP_RMDIR = 2
+_SFTP_OP_REMOVE = 3
+_SFTP_OP_RENAME = 4
+
+
 actor Client(cap: net.TCPConnectCap,
              host: str,
              username: str,
@@ -750,6 +819,8 @@ actor Client(cap: net.TCPConnectCap,
     # on_connect(err) or on_close fires
     var _connected = False
     var _ended = False
+    # Why the connection ended, for Sftp sessions created after that
+    var _end_reason: ?str = None
     # Set by __resume__: a Client restored from the database does not
     # connect again
     var _restored = False
@@ -772,14 +843,39 @@ actor Client(cap: net.TCPConnectCap,
     # The native context delivers on_connect and on_close to these. Each
     # records the report in the message that sends it on, so that the
     # database holds both or neither.
+    var _sftp_deferred: list[action(str) -> None] = []
+
+    def _sftp_client_gone(fail: action(str) -> None) -> bool:
+        """True, and fail(reason) now or once the reason is known, when the
+        connection has ended."""
+        if _client is not None:
+            return False
+        r = _end_reason
+        if r is not None:
+            fail(r)
+        else:
+            _sftp_deferred.append(fail)
+        return True
+
+    def _sftp_ended(reason: str) -> None:
+        if _end_reason is None:
+            _end_reason = reason
+        deferred = _sftp_deferred
+        _sftp_deferred = []
+        for fail in deferred:
+            fail(reason)
+
     action def _report_connect(c: Client, err: ?Exception) -> None:
         _connected = err is None
         _ended = err is not None
         on_connect(self, err)
+        if err is not None:
+            _sftp_ended(str(err))
 
     action def _report_close(c: Client, reason: str) -> None:
         _ended = True
         on_close(self, reason)
+        _sftp_ended(reason)
 
     action def accept_hostkey() -> None:
         """Accept the currently pending host key (not persisted)"""
@@ -837,6 +933,106 @@ actor Client(cap: net.TCPConnectCap,
     action def channel_close(channel: Channel) -> None:
         NotImplemented
 
+    # Internal SFTP operations (used by the Sftp actor). Each Sftp method
+    # calls one of these; the native side queues the operation on the
+    # session and runs it on this Client's event loop.
+    #
+    # A Client whose connection has ended has no native state. Its end is
+    # then reported (to on_connect or on_close) through _report_connect or
+    # _report_close, which C sends before it frees that state. A call that
+    # finds no native state and no reason yet came ahead of that report, so
+    # it waits in _sftp_deferred for the report and fails with its reason.
+
+    action def sftp_create(sftp: Sftp,
+                           on_open: action(Sftp, ?str) -> None,
+                           on_close: action(Sftp, str) -> None,
+                           max_inflight: int,
+                           chunk_size: int) -> None:
+        if not _sftp_client_gone(lambda r: on_open(sftp, r)):
+            _sftp_create(sftp, on_open, on_close, max_inflight, chunk_size)
+
+    action def sftp_put(sftp: Sftp,
+                        path: str,
+                        data: bytes,
+                        mode: int,
+                        on_done: action(Sftp, ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, r)):
+            _sftp_put(sftp, path, data, mode, on_done)
+
+    action def sftp_get(sftp: Sftp,
+                        path: str,
+                        on_data: action(Sftp, bytes) -> None,
+                        on_done: action(Sftp, ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, r)):
+            _sftp_get(sftp, path, on_data, on_done)
+
+    action def sftp_simple(sftp: Sftp,
+                           op: int,
+                           path: str,
+                           path2: str,
+                           mode: int,
+                           on_done: action(Sftp, ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, r)):
+            _sftp_simple(sftp, op, path, path2, mode, on_done)
+
+    action def sftp_stat(sftp: Sftp,
+                         path: str,
+                         follow: bool,
+                         on_done: action(Sftp, ?SftpAttributes, ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, None, r)):
+            _sftp_stat(sftp, path, follow, on_done)
+
+    action def sftp_listdir(sftp: Sftp,
+                            path: str,
+                            on_done: action(Sftp, list[SftpAttributes], ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, [], r)):
+            _sftp_listdir(sftp, path, on_done)
+
+    action def sftp_realpath(sftp: Sftp,
+                             path: str,
+                             on_done: action(Sftp, ?str, ?str) -> None) -> None:
+        if not _sftp_client_gone(lambda r: on_done(sftp, None, r)):
+            _sftp_realpath(sftp, path, on_done)
+
+    action def sftp_close(sftp: Sftp) -> None:
+        if _client is not None:
+            _sftp_close(sftp)
+
+    proc def _sftp_create(sftp: Sftp,
+                          on_open: action(Sftp, ?str) -> None,
+                          on_close: action(Sftp, str) -> None,
+                          max_inflight: int,
+                          chunk_size: int) -> None:
+        NotImplemented
+
+    proc def _sftp_put(sftp: Sftp, path: str, data: bytes, mode: int,
+                       on_done: action(Sftp, ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_get(sftp: Sftp, path: str,
+                       on_data: action(Sftp, bytes) -> None,
+                       on_done: action(Sftp, ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_simple(sftp: Sftp, op: int, path: str, path2: str, mode: int,
+                          on_done: action(Sftp, ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_stat(sftp: Sftp, path: str, follow: bool,
+                        on_done: action(Sftp, ?SftpAttributes, ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_listdir(sftp: Sftp, path: str,
+                           on_done: action(Sftp, list[SftpAttributes], ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_realpath(sftp: Sftp, path: str,
+                            on_done: action(Sftp, ?str, ?str) -> None) -> None:
+        NotImplemented
+
+    proc def _sftp_close(sftp: Sftp) -> None:
+        NotImplemented
+
     action def _resume() -> None:
         if _ended:
             return
@@ -845,6 +1041,7 @@ actor Client(cap: net.TCPConnectCap,
             on_close(self, "resume")
         else:
             on_connect(self, OSError("resume"))
+        _sftp_ended("resume")
 
     mut def __resume__() -> None:
         NotImplemented
@@ -973,6 +1170,183 @@ actor Channel(client: Client,
     def __startup__():
         _init()
 
+
+
+actor Sftp(client: Client,
+           on_open: action(Sftp, ?str) -> None,
+           on_close: action(Sftp, str) -> None,
+           max_inflight: int=16,
+           chunk_size: int=65536):
+    """SFTP session on a channel of a Client, without blocking
+
+    Opens a channel on client, starts the server's sftp subsystem on it and
+    runs libssh's SFTP client in non-blocking mode on the Client's
+    connection and worker thread: no call waits for the network, and any
+    number of Sftp sessions, on one Client or many, run at the same time.
+
+    on_open(err) fires exactly once: err is None once the session is ready.
+    on_close(reason) fires exactly once after a successful on_open, when the
+    session ends: "closed" after close(), the Client's close reason when the
+    Client closes, or the error that broke the session.
+
+    Operations queue in call order, may be issued before on_open, and run
+    one at a time; every operation reports once through its on_done, with
+    err None on success, otherwise a message that names the operation and
+    the path. Operations still pending when the session ends fail with the
+    reason that on_close gets. A failure that the server reports, such as a
+    missing file, fails only the operation; anything else that breaks the
+    SFTP stream ends the session.
+
+    put and get pipeline their transfer: they keep up to max_inflight
+    requests of chunk_size bytes in flight, chunk_size lowered to the
+    server's limits (OpenSSH: 255 KiB). For more operations at the same
+    time, open more Sftp sessions; each has its own channel. A session runs
+    for a bounded amount of work at a time, so a fast transfer does not hold
+    up the other actors on the Client's worker thread.
+
+    The first Sftp on a Client turns on TCP_NODELAY for the Client's
+    connection: SFTP is request and reply, and Nagle's algorithm would hold
+    the end of each request until the server's delayed ACK.
+
+    After a restore from the database the session is gone. If on_open had
+    not fired, it fires with "resume", and if the session had opened and
+    on_close had not fired, on_close fires with "resume". The on_done of
+    operations pending at that point does not fire, and operations called
+    after the restore fail at once.
+    """
+
+    # Pointer to the native SFTP context (opaque)
+    var _sftp: ?cptr = None
+    # What _resume reports from after a restore from the database: _opened
+    # is set when on_open(None) fires, _ended when on_open(err) or on_close
+    # fires
+    var _opened = False
+    var _ended = False
+
+    # The Client delivers on_open and on_close to these, which record the
+    # report in the message that sends it on. Only the native context holds
+    # them (see Client._init).
+    action def _report_open(s: Sftp, err: ?str) -> None:
+        # A restored Client answers an sftp_create that was pending in the
+        # database with an error, after _resume has reported
+        if _ended:
+            return
+        _opened = err is None
+        _ended = err is not None
+        on_open(self, err)
+
+    action def _report_close(s: Sftp, reason: str) -> None:
+        _ended = True
+        on_close(self, reason)
+
+    proc def _init() -> None:
+        client.sftp_create(self, _report_open, _report_close, max_inflight, chunk_size)
+
+    action def put(remote: str,
+                   data: bytes,
+                   on_done: action(Sftp, ?str) -> None,
+                   mode: int=0o644) -> None:
+        """Write data to the remote file, replacing its contents
+
+        The file is created with mode if it does not exist. on_done fires
+        once the server has confirmed every write and the close.
+        """
+        client.sftp_put(self, remote, data, mode, on_done)
+
+    action def get(remote: str,
+                   on_data: action(Sftp, bytes) -> None,
+                   on_done: action(Sftp, ?str) -> None) -> None:
+        """Read the remote file
+
+        Delivers the contents in order through on_data, in chunks of at
+        most chunk_size bytes, then on_done. After an error, the chunks
+        delivered are a prefix of the file. The chunks are delivered as
+        they arrive, with no flow control towards the receiver.
+        """
+        client.sftp_get(self, remote, on_data, on_done)
+
+    action def stat(remote: str,
+                    on_done: action(Sftp, ?SftpAttributes, ?str) -> None) -> None:
+        """Get the attributes of a remote file, following symbolic links
+
+        on_done gets the attributes and None, or None and the error.
+        """
+        client.sftp_stat(self, remote, True, on_done)
+
+    action def lstat(remote: str,
+                     on_done: action(Sftp, ?SftpAttributes, ?str) -> None) -> None:
+        """Get the attributes of a remote file, not following symbolic links"""
+        client.sftp_stat(self, remote, False, on_done)
+
+    action def listdir(remote: str,
+                       on_done: action(Sftp, list[SftpAttributes], ?str) -> None) -> None:
+        """List a remote directory
+
+        on_done gets the entries, without "." and "..", in the server's
+        order, and None; or an empty list and the error.
+        """
+        client.sftp_listdir(self, remote, on_done)
+
+    action def mkdir(remote: str,
+                     on_done: action(Sftp, ?str) -> None,
+                     mode: int=0o755) -> None:
+        """Create a remote directory"""
+        client.sftp_simple(self, _SFTP_OP_MKDIR, remote, "", mode, on_done)
+
+    action def rmdir(remote: str,
+                     on_done: action(Sftp, ?str) -> None) -> None:
+        """Remove an empty remote directory"""
+        client.sftp_simple(self, _SFTP_OP_RMDIR, remote, "", 0, on_done)
+
+    action def remove(remote: str,
+                      on_done: action(Sftp, ?str) -> None) -> None:
+        """Remove a remote file"""
+        client.sftp_simple(self, _SFTP_OP_REMOVE, remote, "", 0, on_done)
+
+    action def rename(remote: str,
+                      new_remote: str,
+                      on_done: action(Sftp, ?str) -> None) -> None:
+        """Rename a remote file or directory
+
+        With OpenSSH, new_remote is replaced if it exists (the
+        posix-rename@openssh.com extension); a server without it fails
+        instead.
+        """
+        client.sftp_simple(self, _SFTP_OP_RENAME, remote, new_remote, 0, on_done)
+
+    action def realpath(remote: str,
+                        on_done: action(Sftp, ?str, ?str) -> None) -> None:
+        """Resolve a remote path to an absolute path without "." and ".."
+
+        on_done gets the path and None, or None and the error.
+        """
+        client.sftp_realpath(self, remote, on_done)
+
+    action def close() -> None:
+        """Close the session, failing operations that have not finished"""
+        client.sftp_close(self)
+
+    proc def _cleanup_native() -> None:
+        NotImplemented
+
+    action def __cleanup__() -> None:
+        if _sftp is not None:
+            _cleanup_native()
+
+    action def _resume() -> None:
+        if _ended:
+            return
+        _ended = True
+        if _opened:
+            on_close(self, "resume")
+        else:
+            on_open(self, "resume")
+
+    mut def __resume__() -> None:
+        NotImplemented
+
+    def __startup__():
+        _init()
 
 
 actor RunCommand(client: Client,
@@ -1514,7 +1888,6 @@ actor ScpGet(client: Client,
                 _finish("timeout")
                 _channel.close()
             after timeout: _timed_out()
-
 
 
 actor Server(cap: net.TCPListenCap,
