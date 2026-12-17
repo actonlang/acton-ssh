@@ -176,12 +176,12 @@ actor Tester(env: Env, actondb: str, app: str, verbose: bool, port_chunk: int):
         paid = p.aid()
         psp[paid] = "app%d" % (state // 2 + 1)
 
-    proc def __startup__():
+    action def __startup__():
         dbc_start()
         start_app()
 
 actor main(env: Env):
-    proc def __startup__():
+    action def __startup__():
         if len(env.argv) < 3:
             print("usage: db_resume_check ACTONDB APP [--verbose]")
             env.exit(2)

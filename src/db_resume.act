@@ -529,7 +529,7 @@ actor main(env: Env):
         else:
             _late("SshListenPipe data")
 
-    proc def __startup__():
+    action def __startup__():
         s = ssh.Server(listen_cap, "127.0.0.1", u16(0), listened, server_closed,
                        session_started, auth_requested, channel_requested, on_exec=exec_requested,
                        on_session_close=session_closed)
