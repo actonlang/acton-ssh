@@ -556,16 +556,22 @@ static void ssh_debug_log(const char *fmt, ...) {
  * string ends at its first NUL, so if s contains one, or if there is no
  * memory, this writes why to errmsg, naming s by what, and returns NULL. */
 static char *str_to_cstring(B_str s, const char *what, char *errmsg, size_t errlen) {
-    if (memchr(s->str, 0, (size_t)s->nbytes) != NULL) {
-        snprintf(errmsg, errlen, "NUL byte in SSH %s", what);
-        return NULL;
+    act_chunks it;
+    actStrChunks(&it, s);
+    const unsigned char *p;
+    int64_t n;
+    while (actChunkNext(&it, &p, &n)) {
+        if (memchr(p, 0, (size_t)n) != NULL) {
+            snprintf(errmsg, errlen, "NUL byte in SSH %s", what);
+            return NULL;
+        }
     }
     char *copy = malloc((size_t)s->nbytes + 1);
     if (copy == NULL) {
         snprintf(errmsg, errlen, "Unable to copy SSH %s", what);
         return NULL;
     }
-    memcpy(copy, s->str, (size_t)s->nbytes);
+    actStrCopyTo((unsigned char *)copy, s);
     copy[s->nbytes] = '\0';
     return copy;
 }
@@ -1383,8 +1389,10 @@ static int channel_queue_write(ssh_client_ctx *c, ssh_channel_ctx *ch, B_bytes d
         ch->write_buffered + (size_t)data->nbytes > (size_t)c->max_write_buffer) {
         return -1;
     }
+    // The writes read the bytes in one run, so a node is flattened once here
+    B_bytes flat = data != NULL ? actBytesFlat(data) : NULL;
     write_chunk_t *chunk = acton_calloc(1, sizeof(write_chunk_t));
-    chunk->data = data;
+    chunk->data = flat;
     chunk->offset = 0;
     chunk->next = NULL;
     write_chunk_t *tail = ch->write_tail;
@@ -1415,7 +1423,7 @@ static void channel_try_write(ssh_client_ctx *c, ssh_channel_ctx *ch) {
         size_t remaining = chunk->data->nbytes - chunk->offset;
         if (remaining > SSH_WRITE_CALL_MAX)
             remaining = SSH_WRITE_CALL_MAX;
-        int rc = ssh_channel_write(ch->channel, chunk->data->str + chunk->offset, (uint32_t)remaining);
+        int rc = ssh_channel_write(ch->channel, chunk->data->bytes + chunk->offset, (uint32_t)remaining);
         if (rc > 0) {
             chunk->offset += (size_t)rc;
             ch->write_sent += (size_t)rc;
@@ -1704,7 +1712,7 @@ static char *bytes_to_cstring(B_bytes data) {
     char *copy = malloc((size_t)data->nbytes + 1);
     if (copy == NULL)
         return NULL;
-    memcpy(copy, data->str, (size_t)data->nbytes);
+    actBytesCopyTo((unsigned char *)copy, data);
     copy[data->nbytes] = '\0';
     return copy;
 }
@@ -2037,32 +2045,48 @@ static enum ssh_known_hosts_e client_known_hosts_state(ssh_client_ctx *c,
     for (char *lc = lookup; *lc != '\0'; lc++)
         *lc = (char)tolower((unsigned char)*lc);
 
+    /* The lines are read from one run of the bytes, a malloc'd copy for a
+     * node, made without raising since this runs in the client's event
+     * callbacks */
+    const unsigned char *kh = known_hosts->bytes;
+    unsigned char *kh_copy = NULL;
+    if (kh == NULL) {
+        kh_copy = malloc((size_t)known_hosts->nbytes);
+        if (kh_copy == NULL) {
+            free(lookup);
+            ssh_key_free(server_key);
+            return SSH_KNOWN_HOSTS_ERROR;
+        }
+        actBytesCopyTo(kh_copy, known_hosts);
+        kh = kh_copy;
+    }
+
     enum ssh_known_hosts_e found = SSH_KNOWN_HOSTS_UNKNOWN;
     size_t offset = 0;
     while (offset < (size_t)known_hosts->nbytes) {
         size_t end = offset;
-        while (end < (size_t)known_hosts->nbytes && known_hosts->str[end] != '\n')
+        while (end < (size_t)known_hosts->nbytes && kh[end] != '\n')
             end++;
         size_t len = end - offset;
-        if (len > 0 && known_hosts->str[offset + len - 1] == '\r')
+        if (len > 0 && kh[offset + len - 1] == '\r')
             len--;
 
         size_t first = 0;
-        while (first < len && (known_hosts->str[offset + first] == ' ' ||
-                               known_hosts->str[offset + first] == '\t'))
+        while (first < len && (kh[offset + first] == ' ' ||
+                               kh[offset + first] == '\t'))
             first++;
         /* Skip @cert-authority / @revoked marker lines like libssh does
          * ("we do not completely support them anyway", knownhosts.c); a
          * marker's hostname pattern could otherwise never match, so this
          * makes the ignore explicit rather than coincidental. */
-        if (first < len && known_hosts->str[offset + first] != '#' &&
-            known_hosts->str[offset + first] != '@') {
+        if (first < len && kh[offset + first] != '#' &&
+            kh[offset + first] != '@') {
             char *line = malloc(len - first + 1);
             if (line == NULL) {
                 found = SSH_KNOWN_HOSTS_ERROR;
                 break;
             }
-            memcpy(line, known_hosts->str + offset + first, len - first);
+            memcpy(line, kh + offset + first, len - first);
             line[len - first] = '\0';
 
             struct ssh_knownhosts_entry *entry = NULL;
@@ -2090,6 +2114,7 @@ static enum ssh_known_hosts_e client_known_hosts_state(ssh_client_ctx *c,
         offset = end < (size_t)known_hosts->nbytes ? end + 1 : end;
     }
 
+    free(kh_copy);
     free(lookup);
     ssh_key_free(server_key);
     return found;
@@ -2705,7 +2730,10 @@ B_str sshQ_libQ_version() {
 
 B_NoneType sshQ_libQ__debug(B_str msg) {
     if (ssh_debug_enabled) {
-        ssh_debug_log("%.*s", msg->nbytes < INT_MAX ? (int)msg->nbytes : INT_MAX, (const char *)msg->str);
+        unsigned char *copy = NULL;
+        const unsigned char *p = actStrRead(msg, &copy);
+        ssh_debug_log("%.*s", msg->nbytes < INT_MAX ? (int)msg->nbytes : INT_MAX, (const char *)p);
+        free(copy);
     }
     return B_None;
 }
@@ -2889,7 +2917,10 @@ $R sshQ_libQ_ClientD_reject_hostkeyG_local(sshQ_libQ_Client self, $Cont c$cont, 
 
     char errmsg[256] = {0};
     int reason_len = reason->nbytes < (int64_t)sizeof(errmsg) ? (int)reason->nbytes : (int)sizeof(errmsg);
-    snprintf(errmsg, sizeof(errmsg), "Host key rejected: %.*s", reason_len, (const char *)reason->str);
+    unsigned char *copy = NULL;
+    const unsigned char *p = actStrRead(reason, &copy);
+    snprintf(errmsg, sizeof(errmsg), "Host key rejected: %.*s", reason_len, (const char *)p);
+    free(copy);
     client_fail(c, CLIENT_ERR_HOSTKEY, errmsg);
 
     return $R_CONT(c$cont, B_None);
@@ -3336,8 +3367,10 @@ static int server_channel_queue_write(ssh_server_session_ctx *s, ssh_server_chan
         ch->write_buffered + (size_t)data->nbytes > (size_t)limit) {
         return -1;
     }
+    // The writes read the bytes in one run, so a node is flattened once here
+    B_bytes flat = data != NULL ? actBytesFlat(data) : NULL;
     server_write_chunk_t *chunk = acton_calloc(1, sizeof(server_write_chunk_t));
-    chunk->data = data;
+    chunk->data = flat;
     chunk->offset = 0;
     chunk->is_stderr = is_stderr;
     chunk->next = NULL;
@@ -3379,9 +3412,9 @@ static void server_channel_try_write(ssh_server_session_ctx *s, ssh_server_chann
             remaining = SSH_WRITE_CALL_MAX;
         int rc;
         if (chunk->is_stderr) {
-            rc = ssh_channel_write_stderr(ch->channel, chunk->data->str + chunk->offset, (uint32_t)remaining);
+            rc = ssh_channel_write_stderr(ch->channel, chunk->data->bytes + chunk->offset, (uint32_t)remaining);
         } else {
-            rc = ssh_channel_write(ch->channel, chunk->data->str + chunk->offset, (uint32_t)remaining);
+            rc = ssh_channel_write(ch->channel, chunk->data->bytes + chunk->offset, (uint32_t)remaining);
         }
         if (rc > 0) {
             chunk->offset += (size_t)rc;
