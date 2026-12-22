@@ -2,7 +2,6 @@
 
 import logging
 import net
-import std.random
 import lib as ssh
 import testing
 
@@ -221,8 +220,6 @@ actor PipeConnectTimeoutTester(t: testing.EnvT):
     """connect_timeout fails the pipe when the peer accepts TCP but never speaks SSH."""
     var done = False
     var connected = False
-    var port = 0
-    var listen_attempts = 0
     var client_pipe: ?sshpipe.SshPipe = None
     var peers: list[net.TCPListenConnection] = []
 
@@ -270,17 +267,14 @@ actor PipeConnectTimeoutTester(t: testing.EnvT):
 
     def on_listen(l: net.TCPListener, err: ?str):
         if err is not None:
-            listen_attempts += 1
-            if listen_attempts < 5:
-                listen()
-            elif not done:
+            if not done:
                 done = True
                 t.failure(ValueError("listen error: {err}"))
             return
         client_pipe = sshpipe.SshPipe(
             net.TCPConnectCap(net.TCPCap(net.NetCap(t.env.cap))),
             address="127.0.0.1",
-            port=port,
+            port=l.endpoint().port,
             username=PIPE_USER,
             password=PIPE_PASS,
             subsystem="echo",
@@ -291,14 +285,9 @@ actor PipeConnectTimeoutTester(t: testing.EnvT):
         if cp is not None:
             cp.read_cb(_client_read)
 
-    def listen():
-        # TCPListener cannot report an ephemeral port, so pick one at random
-        port = std.random.randint(20000, 39999)
-        net.TCPListener(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))),
-                        "127.0.0.1", port, on_listen, on_accept)
-
     def __startup__():
-        listen()
+        net.TCPListener(net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap))),
+                        "127.0.0.1", 0, on_listen, on_accept)
         after 2.0: on_timeout()
 
 
