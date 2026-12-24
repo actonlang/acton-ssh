@@ -52,6 +52,47 @@
  *     (on_stdout(None)/on_stderr(None)), then on_close. Consumers such as
  *     RunCommand depend on this ordering.
  *
+ * SFTP client (Sftp)
+ *   - An Sftp session is libssh's SFTP client on a channel of a Client, in
+ *     the non-blocking mode (sftp_set_blocking(sftp, 0)) that branch
+ *     non_blocking_sftp_0.12.2 of the actonlang/libssh fork adds (see
+ *     deps/libssh/build.zig.zon): every libssh SFTP call either finishes
+ *     or returns SSH_AGAIN (NULL with sftp_is_pending() for those that
+ *     return a pointer), and is called again with the same arguments later.
+ *     One such call can be pending per sftp_session; sftp_aio requests are
+ *     not limited and share the same transport.
+ *   - The SFTP channel has no channel callbacks: its data stays in libssh's
+ *     channel buffer, where the SFTP transport reads it.
+ *   - The Client keeps its sessions (ssh_sftp_ctx) on c->sftps and runs
+ *     each one in client_drive_sftps, from the READY branch of client_drive,
+ *     after the channels. A session runs its operations (ssh_sftp_op) one at
+ *     a time, in call order; put and get keep up to max_inflight sftp_aio
+ *     requests in flight. New requests wait while libssh has unsent data
+ *     (session_has_pending_write), so the sessions on a connection take
+ *     turns at the socket; the list is rotated after every pass.
+ *   - A run is bounded by SFTP_STEP_BUDGET per turn of the event loop: a
+ *     fast server keeps a transfer busy without end, and that would hold the
+ *     thread of every actor on it. A session that used up its budget sets
+ *     yield, which client_needs_write reports, so UV_WRITABLE brings it back
+ *     on the next turn (client_poll_cb clears it with sftp_new_turn).
+ *   - The first session on a Client sets TCP_NODELAY on its socket: with
+ *     Nagle's algorithm, the end of each request waits for the delayed ACK
+ *     of the one before.
+ *   - Errors: a status the server sends (libssh's SSH_REQUEST_DENIED) fails
+ *     only its operation. Anything else (the channel or connection ended, a
+ *     reply that breaks the protocol) ends the session: sftp_finalize fails
+ *     its operations with the reason and reports on_open or on_close.
+ *     A transfer that fails waits for the replies of its requests in flight
+ *     before it closes the file, so no reply comes for a request libssh has
+ *     forgotten.
+ *   - sftp_finalize frees the file and directory handles of the operations
+ *     without a CLOSE to the server (the server closes them with the
+ *     channel), then sftp_free(), which sends EOF and closes the channel
+ *     without waiting. Client close and finalize end the sessions first.
+ *   - ssh_sftp_ctx and ssh_sftp_op are GC memory, reached from the Client
+ *     context and the Sftp actor (_sftp); the libssh objects they point to
+ *     are libc memory and hold no GC pointers.
+ *
  * Actor/GC/threading model
  *   - Client and ServerSession actors own libssh state and are pinned to a
  *     worker thread. Channel actors invoke action methods on their owning
@@ -132,10 +173,10 @@
  *     would default them to ~/.ssh/known_hosts and /etc/ssh/ssh_known_hosts
  *     and read both during key exchange to order host key algorithms.
  *   - The client's SSH directory is pinned to /dev/null as well, so that
- *     ssh_connect needs no home directory (see
- *     deps/libssh/default-identities.patch). The client reads no files in
- *     that directory: it authenticates only with in-memory keys and
- *     passwords.
+ *     ssh_connect needs no home directory (see commit "Resolve the default
+ *     identities in the SSH directory" in the actonlang/libssh fork). The
+ *     client reads no files in that directory: it authenticates only with
+ *     in-memory keys and passwords.
  *   - Server host keys are generated in-memory unless key material is provided.
  */
 #include <ctype.h>
@@ -145,6 +186,7 @@
 #include <libssh/libssh.h>
 #include <libssh/callbacks.h>
 #include <libssh/server.h>
+#include <libssh/sftp.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -157,6 +199,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <uv.h>
@@ -302,6 +345,10 @@ typedef struct ssh_client_ctx {
     enum ssh_known_hosts_e hostkey_state;
     ssh_channel_ctx *channels;
     ssh_channel_ctx *retired_channels;
+    /* Sftp sessions on this connection, see "SFTP" below */
+    struct ssh_sftp_ctx *sftps;
+    struct ssh_sftp_ctx *retired_sftps;
+    int sftp_nodelay;          /* TCP_NODELAY set for the Sftp sessions */
     $action2 on_connect;
     $action2 on_close;
     $action3 on_hostkey;
@@ -472,6 +519,11 @@ static void channel_drive(ssh_client_ctx *c, ssh_channel_ctx *ch);
 static void channel_fail(ssh_client_ctx *c, ssh_channel_ctx *ch, const char *msg);
 static int client_needs_write(ssh_client_ctx *c);
 static void client_pump_io(ssh_client_ctx *c);
+static void client_drive_sftps(ssh_client_ctx *c);
+static void client_abort_sftps(ssh_client_ctx *c, const char *reason);
+static void client_free_retired_sftps(ssh_client_ctx *c);
+static int sftp_wants_run(ssh_client_ctx *c);
+static void sftp_new_turn(ssh_client_ctx *c);
 
 static void server_accept(ssh_server_ctx *s);
 static void server_close_internal(ssh_server_ctx *s, const char *reason);
@@ -2335,6 +2387,7 @@ static void client_poll_cb(uv_poll_t *handle, int status, int events) {
         client_fail(c, CLIENT_ERR_OS, errmsg);
         return;
     }
+    sftp_new_turn(c);
     int ready = 0;
     if ((events & UV_READABLE) && fd_has_data(c->fd)) {
         ssh_set_fd_toread(c->session);
@@ -2443,6 +2496,10 @@ static void client_pump_io(ssh_client_ctx *c) {
 static int client_needs_write(ssh_client_ctx *c) {
     if (c == NULL)
         return 0;
+    /* An Sftp session that used up its budget runs again on the next turn
+     * of the event loop: the socket is writable then. */
+    if (sftp_wants_run(c))
+        return 1;
     ssh_channel_ctx *ch = c->channels;
     while (ch != NULL) {
         if (ch->pending_req != CHAN_REQ_NONE) {
@@ -2481,6 +2538,7 @@ static void client_on_ready(ssh_client_ctx *c) {
     client_notify_connect(c, CLIENT_ERR_SSH, NULL);
     client_start_keepalive(c);
     client_drive_channels(c);
+    client_drive_sftps(c);
     client_update_poll(c);
 }
 
@@ -2567,6 +2625,7 @@ static void client_drive(ssh_client_ctx *c) {
 
         if (c->state == CLIENT_STATE_READY) {
             client_drive_channels(c);
+            client_drive_sftps(c);
             client_update_poll(c);
             return;
         }
@@ -2587,6 +2646,9 @@ static void client_finalize(ssh_client_ctx *c) {
         ssh_key_free(c->auth_key);
         c->auth_key = NULL;
     }
+    /* Normally done by client_close_internal already; the libssh objects
+     * of the Sftp sessions must go before the session that holds them. */
+    client_abort_sftps(c, c->close_reason ? c->close_reason : "closed");
     if (c->session != NULL) {
         session_event_detach(c->session, &c->event);
         ssh_disconnect(c->session);
@@ -2594,6 +2656,7 @@ static void client_finalize(ssh_client_ctx *c) {
         c->session = NULL;
     }
     client_free_retired_channels(c);
+    client_free_retired_sftps(c);
 
     client_notify_close(c, c->close_reason ? c->close_reason : "closed");
     c->state = CLIENT_STATE_CLOSED;
@@ -2683,6 +2746,12 @@ static void client_close_internal(ssh_client_ctx *c, const char *reason, int for
         client_finish_close(c);
         return;
     }
+
+    /* The Sftp sessions end at once, also on a graceful close: their
+     * pending operations fail with the close reason. sftp_free() queues the
+     * EOF and close of their channels, which the graceful close below
+     * flushes before it closes the socket. */
+    client_abort_sftps(c, c->close_reason ? c->close_reason : "closed");
 
     stop_timer(&c->connect_timer, client_timer_close_cb);
     stop_timer(&c->auth_timer, client_timer_close_cb);
@@ -3171,6 +3240,1203 @@ $R sshQ_libQ_ChannelD__cleanup_nativeG_local(sshQ_libQ_Channel self, $Cont c$con
     ch->close_requested = 1;
     client_drive(c);
     return $R_CONT(c$cont, B_None);
+}
+
+// --- SFTP (the Sftp actor)
+//
+// See "SFTP client (Sftp)" in the header comment. Everything here runs on
+// the worker thread of the Client that owns the session.
+
+/* The operations of Sftp. Keep the first four in sync with _SFTP_OP_* in
+ * lib.act, which passes them to Client.sftp_simple. */
+typedef enum {
+    SFTP_OP_MKDIR = 1,
+    SFTP_OP_RMDIR = 2,
+    SFTP_OP_REMOVE = 3,
+    SFTP_OP_RENAME = 4,
+    SFTP_OP_PUT = 16,
+    SFTP_OP_GET,
+    SFTP_OP_STAT,
+    SFTP_OP_LSTAT,
+    SFTP_OP_LISTDIR,
+    SFTP_OP_REALPATH,
+} sftp_op_kind_t;
+
+typedef enum {
+    SFTP_SESS_INIT = 0,   /* waiting for the Client to be ready */
+    SFTP_SESS_OPENING,    /* ssh_channel_open_session() */
+    SFTP_SESS_SUBSYSTEM,  /* ssh_channel_request_sftp() */
+    SFTP_SESS_HANDSHAKE,  /* sftp_init() */
+    SFTP_SESS_READY,
+    SFTP_SESS_CLOSED,
+} sftp_sess_state_t;
+
+typedef enum {
+    SFTP_STEP_START = 0,  /* the first request: open, opendir, stat, ... */
+    SFTP_STEP_TRANSFER,   /* put/get: sftp_aio requests in flight */
+    SFTP_STEP_LIST,       /* listdir: sftp_readdir() */
+    SFTP_STEP_CLOSE,      /* sftp_close()/sftp_closedir() */
+} sftp_step_t;
+
+/* What one step of an operation ended with */
+typedef enum {
+    SFTP_RUN_DONE = 0,    /* finished and reported */
+    SFTP_RUN_AGAIN,       /* waits for the server */
+    SFTP_RUN_FATAL,       /* broke the session; the reason is in s->fatal */
+} sftp_run_t;
+
+#define SFTP_MAX_INFLIGHT 1024
+#define SFTP_MIN_CHUNK 512
+#define SFTP_MAX_CHUNK (1024 * 1024)
+#define SFTP_ERRLEN 512
+/* What one run of a session may do before it lets the event loop go on:
+ * bytes sent or received, where every request and reply counts at least
+ * SFTP_STEP_MIN_COST. Replies from a fast server keep a transfer busy
+ * without end, which would hold the thread of every actor on it. */
+#define SFTP_STEP_BUDGET (512 * 1024)
+#define SFTP_STEP_MIN_COST 4096
+
+/* One sftp_aio request of a transfer. No GC pointers: the ring is
+ * acton_malloc_atomic() memory. */
+typedef struct sftp_aio_slot {
+    sftp_aio aio;
+    uint64_t offset;
+    uint32_t len;
+} sftp_aio_slot_t;
+
+typedef struct ssh_sftp_op {
+    struct ssh_sftp_op *next;
+    sftp_op_kind_t kind;
+    sftp_step_t step;
+    B_str path;
+    B_str path2;               /* rename: the new path */
+    const char *cpath;         /* path and path2 as C strings for libssh, */
+    const char *cpath2;        /* GC memory, set by sftp_submit */
+    B_bytes data;              /* put */
+    int64_t mode;              /* put, mkdir */
+    $action on_done;           /* its arity depends on kind, see sftp_op_report */
+    $action on_data;           /* get */
+    sftp_file file;            /* put, get: libc memory */
+    sftp_dir dir;              /* listdir: libc memory */
+    sftp_aio_slot_t *ring;     /* put, get: requests in flight, oldest first */
+    int ring_cap;
+    int ring_head;
+    int ring_count;
+    uint64_t offset;           /* put, get: the offset of the next request */
+    uint64_t done;             /* put: bytes confirmed; get: bytes delivered */
+    int eof;                   /* get: the server reported the end at done */
+    int resync;                /* get: a short read; drain, then read on at done */
+    unsigned char *scratch;    /* get: what replies are read into */
+    B_list entries;            /* listdir */
+    char *error;               /* set: the operation failed; it is cleaning up */
+} ssh_sftp_op;
+
+typedef struct ssh_sftp_ctx {
+    struct ssh_sftp_ctx *next;
+    struct ssh_client_ctx *client;
+    sshQ_libQ_Sftp actor;
+    sftp_sess_state_t state;
+    ssh_channel channel;       /* owned by sftp once that is set */
+    sftp_session sftp;
+    int max_inflight;
+    uint32_t chunk_size;
+    uint32_t read_chunk;       /* chunk_size lowered to the server's limits */
+    uint32_t write_chunk;
+    ssh_sftp_op *ops;          /* in call order; the first one runs */
+    ssh_sftp_op *ops_tail;
+    int open_notified;
+    int open_succeeded;
+    int close_notified;
+    int64_t budget;            /* what this run may still do, see SFTP_STEP_BUDGET */
+    int yield;                 /* stopped by the budget; runs again soon */
+    char fatal[SFTP_ERRLEN];   /* the reason of SFTP_RUN_FATAL */
+    $action2 on_open;
+    $action2 on_close;
+} ssh_sftp_ctx;
+
+/* SftpStats, for the whole process. Updated with atomics, since every
+ * Client runs its sessions on its own worker thread. */
+static uint64_t sftp_stat_steps = 0;
+static uint64_t sftp_stat_again = 0;
+static uint64_t sftp_stat_max_step_ns = 0;
+static uint64_t sftp_stat_total_step_ns = 0;
+
+static uint64_t sftp_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* A libssh SFTP call returned instead of waiting */
+static void sftp_count_again(void) {
+    __atomic_fetch_add(&sftp_stat_again, 1, __ATOMIC_RELAXED);
+}
+
+static void sftp_count_step(uint64_t ns) {
+    __atomic_fetch_add(&sftp_stat_steps, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&sftp_stat_total_step_ns, ns, __ATOMIC_RELAXED);
+    uint64_t max = __atomic_load_n(&sftp_stat_max_step_ns, __ATOMIC_RELAXED);
+    while (ns > max &&
+           !__atomic_compare_exchange_n(&sftp_stat_max_step_ns, &max, ns, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+/* An Acton str of text from the server: file names and error messages are
+ * bytes there, and str_from_c raises on invalid UTF-8. Each byte that does
+ * not start a valid UTF-8 sequence becomes '?'. */
+static B_str sftp_str(const char *text) {
+    if (text == NULL)
+        return actStrFromCString("");
+    size_t len = strlen(text);
+    const unsigned char *p = (const unsigned char *)text;
+    char *out = acton_malloc_atomic(len + 1);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b = p[i];
+        size_t n = 0;
+        uint32_t cp = 0;
+        if (b < 0x80) {
+            out[i] = (char)b;
+            i++;
+            continue;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            n = 2;
+            cp = b & 0x1F;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            n = 3;
+            cp = b & 0x0F;
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            n = 4;
+            cp = b & 0x07;
+        }
+        int ok = n > 0 && i + n <= len;
+        for (size_t k = 1; ok && k < n; k++) {
+            if ((p[i + k] & 0xC0) != 0x80)
+                ok = 0;
+            else
+                cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        /* Overlong forms, surrogates and code points past U+10FFFF */
+        if (ok && ((n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+                   (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF))
+            ok = 0;
+        if (!ok) {
+            out[i] = '?';
+            i++;
+            continue;
+        }
+        memcpy(out + i, p + i, n);
+        i += n;
+    }
+    out[len] = '\0';
+    return actStrFromCStringLength(out, (int64_t)len);
+}
+
+static const char *sftp_fx_name(int code) {
+    switch (code) {
+    case SSH_FX_OK: return "ok";
+    case SSH_FX_EOF: return "end of file";
+    case SSH_FX_NO_SUCH_FILE: return "no such file";
+    case SSH_FX_PERMISSION_DENIED: return "permission denied";
+    case SSH_FX_FAILURE: return "failure";
+    case SSH_FX_BAD_MESSAGE: return "bad message";
+    case SSH_FX_NO_CONNECTION: return "no connection";
+    case SSH_FX_CONNECTION_LOST: return "connection lost";
+    case SSH_FX_OP_UNSUPPORTED: return "operation unsupported";
+    case SSH_FX_INVALID_HANDLE: return "invalid handle";
+    case SSH_FX_NO_SUCH_PATH: return "no such path";
+    case SSH_FX_FILE_ALREADY_EXISTS: return "file already exists";
+    case SSH_FX_WRITE_PROTECT: return "write protected";
+    case SSH_FX_NO_MEDIA: return "no media";
+    default: return "error";
+    }
+}
+
+static ssh_sftp_ctx *sftp_from_actor(sshQ_libQ_Sftp sftp) {
+    if (sftp == NULL)
+        return NULL;
+    return sftp->_sftp;
+}
+
+/* Whether the session can go on after a libssh SFTP call failed. It can
+ * after a status the server sent: libssh reports those, and only those, with
+ * SSH_REQUEST_DENIED ("SFTP server: ..."). Any other failure (the channel or
+ * connection ended, a reply that breaks the protocol, out of memory) may
+ * have left the SFTP stream out of step. */
+static int sftp_failure_is_fatal(ssh_sftp_ctx *s) {
+    ssh_session session = s->client != NULL ? s->client->session : NULL;
+    if (session == NULL || s->channel == NULL)
+        return 1;
+    if (ssh_get_status(session) & (SSH_CLOSED | SSH_CLOSED_ERROR))
+        return 1;
+    if (ssh_channel_is_closed(s->channel) || ssh_channel_is_eof(s->channel))
+        return 1;
+    return ssh_get_error_code(session) != SSH_REQUEST_DENIED;
+}
+
+/* "<what> <path>: <libssh error> [<SFTP status>]" for the last failure */
+static void sftp_error_text(ssh_sftp_ctx *s, const char *what, const char *path,
+                            char *buf, size_t len) {
+    ssh_session session = s->client != NULL ? s->client->session : NULL;
+    const char *err = session != NULL ? ssh_get_error(session) : NULL;
+    if (err == NULL || err[0] == '\0')
+        err = "SFTP error";
+    if (session != NULL && s->sftp != NULL &&
+        ssh_get_error_code(session) == SSH_REQUEST_DENIED &&
+        sftp_get_error(s->sftp) != SSH_FX_OK) {
+        snprintf(buf, len, "%s %s: %s [%s]", what, path, err,
+                 sftp_fx_name(sftp_get_error(s->sftp)));
+    } else {
+        snprintf(buf, len, "%s %s: %s", what, path, err);
+    }
+}
+
+static void sftp_op_set_error(ssh_sftp_op *op, const char *msg) {
+    if (op->error == NULL)
+        ACTON_STORE(op, op->error, acton_strdup(msg));
+}
+
+/* A libssh call of op failed: SFTP_RUN_FATAL with the reason in s->fatal if
+ * that broke the session, otherwise op->error is set and the operation
+ * cleans up and reports it (SFTP_RUN_DONE). */
+static sftp_run_t sftp_op_failed(ssh_sftp_ctx *s, ssh_sftp_op *op,
+                                 const char *what, const char *path) {
+    char buf[SFTP_ERRLEN];
+    sftp_error_text(s, what, path, buf, sizeof(buf));
+    if (sftp_failure_is_fatal(s)) {
+        snprintf(s->fatal, sizeof(s->fatal), "%s", buf);
+        return SFTP_RUN_FATAL;
+    }
+    sftp_op_set_error(op, buf);
+    return SFTP_RUN_DONE;
+}
+
+static void sftp_notify_open(ssh_sftp_ctx *s, const char *err) {
+    if (s->open_notified)
+        return;
+    s->open_notified = 1;
+    if (err == NULL)
+        s->open_succeeded = 1;
+    if (s->on_open != NULL) {
+        $action2 f = s->on_open;
+        SSH_DELIVER(f, s->actor, err != NULL ? (B_value)sftp_str(err) : B_None);
+    }
+}
+
+static void sftp_notify_close(ssh_sftp_ctx *s, const char *reason) {
+    if (s->close_notified || !s->open_succeeded)
+        return;
+    s->close_notified = 1;
+    if (s->on_close != NULL) {
+        $action2 f = s->on_close;
+        SSH_DELIVER(f, s->actor, sftp_str(reason));
+    }
+}
+
+/* Report the end of op to its on_done. err NULL is success; result is the
+ * attributes of stat and lstat and the path of realpath. */
+static void sftp_op_report(sshQ_libQ_Sftp actor, ssh_sftp_op *op,
+                           const char *err, B_value result) {
+    B_value e = err != NULL ? (B_value)sftp_str(err) : B_None;
+    if (op->on_done == NULL)
+        return;
+    switch (op->kind) {
+    case SFTP_OP_STAT:
+    case SFTP_OP_LSTAT:
+    case SFTP_OP_REALPATH: {
+        $action3 f = ($action3)op->on_done;
+        SSH_DELIVER(f, actor, err == NULL ? result : B_None, e);
+        break;
+    }
+    case SFTP_OP_LISTDIR: {
+        $action3 f = ($action3)op->on_done;
+        B_list entries = err == NULL && op->entries != NULL ? op->entries : B_listD_new(0);
+        SSH_DELIVER(f, actor, entries, e);
+        break;
+    }
+    default: {
+        $action2 f = ($action2)op->on_done;
+        SSH_DELIVER(f, actor, e);
+        break;
+    }
+    }
+    /* Nothing is delivered for op after this; let the GC have what it holds */
+    op->on_done = NULL;
+    op->on_data = NULL;
+    op->data = NULL;
+    op->entries = NULL;
+}
+
+/* Free a file or directory handle without a CLOSE to the server, for a
+ * session that ends: the server closes the handles of a channel that
+ * closes. The structs are public in sftp.h, and libssh allocates them and
+ * their fields with the libc allocator. */
+static void sftp_discard_file(sftp_file file) {
+    if (file == NULL)
+        return;
+    if (file->handle != NULL)
+        ssh_string_free(file->handle);
+    free(file->name);
+    free(file);
+}
+
+static void sftp_discard_dir(sftp_dir dir) {
+    if (dir == NULL)
+        return;
+    if (dir->handle != NULL)
+        ssh_string_free(dir->handle);
+    if (dir->buffer != NULL)
+        ssh_buffer_free(dir->buffer);
+    free(dir->name);
+    free(dir);
+}
+
+/* Spend n bytes of the run's budget. False once it is used up: the
+ * caller stops, returns SFTP_RUN_AGAIN and the session runs again on the
+ * next turn of the event loop. */
+static int sftp_spend(ssh_sftp_ctx *s, size_t n) {
+    s->budget -= n < SFTP_STEP_MIN_COST ? SFTP_STEP_MIN_COST : (int64_t)n;
+    if (s->budget > 0)
+        return 1;
+    s->yield = 1;
+    return 0;
+}
+
+/* A turn of the event loop for c: the sessions that used up their budget
+ * may run again. client_pump_io drives c many times in one turn while data
+ * keeps arriving, so the budget is per turn, not per run. */
+static void sftp_new_turn(ssh_client_ctx *c) {
+    for (ssh_sftp_ctx *s = c->sftps; s != NULL; s = s->next)
+        s->yield = 0;
+}
+
+static int sftp_wants_run(ssh_client_ctx *c) {
+    for (ssh_sftp_ctx *s = c->sftps; s != NULL; s = s->next) {
+        if (s->yield && s->state != SFTP_SESS_CLOSED)
+            return 1;
+    }
+    return 0;
+}
+
+static void sftp_ring_push(ssh_sftp_op *op, sftp_aio aio, uint64_t offset, uint32_t len) {
+    int i = (op->ring_head + op->ring_count) % op->ring_cap;
+    op->ring[i].aio = aio;
+    op->ring[i].offset = offset;
+    op->ring[i].len = len;
+    op->ring_count++;
+}
+
+static void sftp_ring_pop(ssh_sftp_op *op) {
+    op->ring[op->ring_head].aio = NULL;
+    op->ring_head = (op->ring_head + 1) % op->ring_cap;
+    op->ring_count--;
+}
+
+/* Release the libssh objects of an operation that is abandoned */
+static void sftp_op_release(ssh_sftp_op *op) {
+    while (op->ring_count > 0) {
+        sftp_aio aio = op->ring[op->ring_head].aio;
+        if (aio != NULL)
+            sftp_aio_free(aio);
+        sftp_ring_pop(op);
+    }
+    sftp_discard_file(op->file);
+    op->file = NULL;
+    sftp_discard_dir(op->dir);
+    op->dir = NULL;
+}
+
+/* End the session: fail its operations with reason, free its libssh
+ * objects and report on_open(reason) or on_close(reason). Leaves s on
+ * c->sftps; client_drive_sftps and client_abort_sftps retire it. */
+static void sftp_finalize(ssh_sftp_ctx *s, const char *reason) {
+    if (s->state == SFTP_SESS_CLOSED)
+        return;
+    if (ssh_debug_enabled)
+        ssh_debug_log("sftp finalize: ctx=%p state=%d reason=%s", (void *)s, (int)s->state, reason);
+    s->state = SFTP_SESS_CLOSED;
+    sshQ_libQ_Sftp actor = s->actor;
+
+    while (s->ops != NULL) {
+        ssh_sftp_op *op = s->ops;
+        ACTON_STORE(s, s->ops, op->next);
+        sftp_op_release(op);
+        sftp_op_report(actor, op, reason, NULL);
+    }
+    s->ops_tail = NULL;
+
+    /* sftp_free() sends EOF and closes the channel, without waiting */
+    if (s->sftp != NULL) {
+        sftp_free(s->sftp);
+        s->sftp = NULL;
+        s->channel = NULL;
+    } else if (s->channel != NULL) {
+        ssh_channel_free(s->channel);
+        s->channel = NULL;
+    }
+
+    if (s->open_succeeded)
+        sftp_notify_close(s, reason);
+    else
+        sftp_notify_open(s, reason);
+    if (actor != NULL)
+        actor->_sftp = NULL;
+    s->actor = NULL;
+    s->on_open = NULL;
+    s->on_close = NULL;
+}
+
+static sftp_run_t sftp_close_file(ssh_sftp_ctx *s, ssh_sftp_op *op, const char *what) {
+    const char *path = op->cpath;
+    if (op->file != NULL) {
+        int rc = sftp_close(op->file);
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            return SFTP_RUN_AGAIN;
+        }
+        /* sftp_close() freed the file */
+        op->file = NULL;
+        if (rc != SSH_OK) {
+            char buf[SFTP_ERRLEN];
+            snprintf(buf, sizeof(buf), "%s (close)", what);
+            if (sftp_op_failed(s, op, buf, path) == SFTP_RUN_FATAL)
+                return SFTP_RUN_FATAL;
+        }
+    }
+    sftp_op_report(s->actor, op, op->error, NULL);
+    return SFTP_RUN_DONE;
+}
+
+static sftp_run_t sftp_transfer_put(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    ssh_session session = s->client->session;
+    const char *path = op->cpath;
+    uint64_t size = (uint64_t)op->data->nbytes;
+    while (sftp_spend(s, 0)) {
+        int progress = 0;
+        /* Collect the replies, oldest first. Each ends its request even
+         * when the operation has failed, so that no reply comes for a
+         * request libssh has forgotten. */
+        while (op->ring_count > 0) {
+            sftp_aio_slot_t *slot = &op->ring[op->ring_head];
+            uint32_t len = slot->len;
+            ssize_t rc = sftp_aio_wait_write(&slot->aio);
+            if (rc == SSH_AGAIN) {
+                sftp_count_again();
+                break;
+            }
+            /* sftp_aio_wait_write() freed the aio */
+            sftp_ring_pop(op);
+            progress = 1;
+            if (rc < 0) {
+                if (sftp_op_failed(s, op, "put", path) == SFTP_RUN_FATAL)
+                    return SFTP_RUN_FATAL;
+                continue;
+            }
+            if ((uint64_t)rc != len && op->error == NULL) {
+                char buf[SFTP_ERRLEN];
+                snprintf(buf, sizeof(buf), "put %s: the server wrote %zd of %u bytes",
+                         path, rc, (unsigned)len);
+                sftp_op_set_error(op, buf);
+            }
+            op->done += (uint64_t)rc;
+            if (!sftp_spend(s, 0))
+                break;
+        }
+        /* Keep max_inflight requests in flight. While libssh has not passed
+         * everything to the socket, new requests wait, and this session
+         * runs again when the socket is writable: that bounds what a
+         * connection buffers, and the sessions on it take turns. */
+        while (op->error == NULL && op->ring_count < op->ring_cap && op->offset < size &&
+               !session_has_pending_write(session)) {
+            uint64_t left = size - op->offset;
+            size_t n = left < s->write_chunk ? (size_t)left : s->write_chunk;
+            sftp_aio aio = NULL;
+            ssize_t rc = sftp_aio_begin_write(op->file, op->data->str + op->offset, n, &aio);
+            if (rc < 0 || aio == NULL) {
+                if (sftp_op_failed(s, op, "put", path) == SFTP_RUN_FATAL)
+                    return SFTP_RUN_FATAL;
+                break;
+            }
+            sftp_ring_push(op, aio, op->offset, (uint32_t)rc);
+            op->offset += (uint64_t)rc;
+            progress = 1;
+            if (!sftp_spend(s, (size_t)rc))
+                break;
+        }
+        if (op->ring_count == 0 && (op->error != NULL || op->offset >= size))
+            return SFTP_RUN_DONE;
+        if (!progress)
+            return SFTP_RUN_AGAIN;
+    }
+    return SFTP_RUN_AGAIN;
+}
+
+static sftp_run_t sftp_transfer_get(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    ssh_session session = s->client->session;
+    const char *path = op->cpath;
+    while (sftp_spend(s, 0)) {
+        int progress = 0;
+        while (op->ring_count > 0) {
+            sftp_aio_slot_t *slot = &op->ring[op->ring_head];
+            uint64_t offset = slot->offset;
+            uint32_t len = slot->len;
+            ssize_t rc = sftp_aio_wait_read(&slot->aio, op->scratch, s->read_chunk);
+            if (rc == SSH_AGAIN) {
+                sftp_count_again();
+                break;
+            }
+            /* sftp_aio_wait_read() freed the aio */
+            sftp_ring_pop(op);
+            progress = 1;
+            if (rc < 0) {
+                if (sftp_op_failed(s, op, "get", path) == SFTP_RUN_FATAL)
+                    return SFTP_RUN_FATAL;
+                continue;
+            }
+            /* After an error, the end of the file or a short read, the
+             * replies in flight are for offsets past a gap: drop them. */
+            if (op->error != NULL || op->eof || op->resync || offset != op->done)
+                continue;
+            if (rc == 0) {
+                op->eof = 1;
+                continue;
+            }
+            if (op->on_data != NULL) {
+                B_bytes chunk = actBytesFromCStringLengthCopy((const char *)op->scratch, (int64_t)rc);
+                $action2 f = ($action2)op->on_data;
+                SSH_DELIVER(f, s->actor, chunk);
+            }
+            op->done += (uint64_t)rc;
+            /* A server may send less than asked before the end of the
+             * file; the requests after this one then leave a gap. */
+            if ((uint64_t)rc < len)
+                op->resync = 1;
+            if (!sftp_spend(s, (size_t)rc))
+                break;
+        }
+        if (op->resync && op->ring_count == 0) {
+            sftp_seek64(op->file, op->done);
+            op->offset = op->done;
+            op->resync = 0;
+        }
+        while (op->error == NULL && !op->eof && !op->resync &&
+               op->ring_count < op->ring_cap && !session_has_pending_write(session)) {
+            sftp_aio aio = NULL;
+            ssize_t rc = sftp_aio_begin_read(op->file, s->read_chunk, &aio);
+            if (rc < 0 || aio == NULL) {
+                if (sftp_op_failed(s, op, "get", path) == SFTP_RUN_FATAL)
+                    return SFTP_RUN_FATAL;
+                break;
+            }
+            sftp_ring_push(op, aio, op->offset, (uint32_t)rc);
+            op->offset += (uint64_t)rc;
+            progress = 1;
+        }
+        if (op->ring_count == 0 && (op->error != NULL || op->eof))
+            return SFTP_RUN_DONE;
+        if (!progress)
+            return SFTP_RUN_AGAIN;
+    }
+    return SFTP_RUN_AGAIN;
+}
+
+/* put and get: open, transfer, close */
+static sftp_run_t sftp_step_transfer(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    int put = op->kind == SFTP_OP_PUT;
+    const char *what = put ? "put" : "get";
+    const char *path = op->cpath;
+    if (op->step == SFTP_STEP_START) {
+        int flags = put ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY;
+        sftp_file file = sftp_open(s->sftp, path, flags, (mode_t)(put ? op->mode : 0));
+        if (file == NULL) {
+            if (sftp_is_pending(s->sftp)) {
+                sftp_count_again();
+                return SFTP_RUN_AGAIN;
+            }
+            if (sftp_op_failed(s, op, what, path) == SFTP_RUN_FATAL)
+                return SFTP_RUN_FATAL;
+            sftp_op_report(s->actor, op, op->error, NULL);
+            return SFTP_RUN_DONE;
+        }
+        op->file = file;
+        op->ring_cap = s->max_inflight;
+        ACTON_STORE(op, op->ring, acton_malloc_atomic(sizeof(sftp_aio_slot_t) * (size_t)op->ring_cap));
+        memset(op->ring, 0, sizeof(sftp_aio_slot_t) * (size_t)op->ring_cap);
+        if (!put)
+            ACTON_STORE(op, op->scratch, acton_malloc_atomic(s->read_chunk));
+        op->step = SFTP_STEP_TRANSFER;
+    }
+    if (op->step == SFTP_STEP_TRANSFER) {
+        sftp_run_t rc = put ? sftp_transfer_put(s, op) : sftp_transfer_get(s, op);
+        if (rc != SFTP_RUN_DONE)
+            return rc;
+        op->step = SFTP_STEP_CLOSE;
+    }
+    return sftp_close_file(s, op, what);
+}
+
+static B_value sftp_attributes_value(sftp_attributes a, const char *name) {
+    const char *kind = "unknown";
+    uint32_t fmt = a->permissions & 0170000;
+    if ((a->flags & SSH_FILEXFER_ATTR_PERMISSIONS) != 0 && fmt != 0) {
+        if (fmt == 0100000)
+            kind = "file";
+        else if (fmt == 0040000)
+            kind = "dir";
+        else if (fmt == 0120000)
+            kind = "symlink";
+        else
+            kind = "special";
+    } else {
+        switch (a->type) {
+        case SSH_FILEXFER_TYPE_REGULAR: kind = "file"; break;
+        case SSH_FILEXFER_TYPE_DIRECTORY: kind = "dir"; break;
+        case SSH_FILEXFER_TYPE_SYMLINK: kind = "symlink"; break;
+        case SSH_FILEXFER_TYPE_SPECIAL: kind = "special"; break;
+        default: break;
+        }
+    }
+    uint64_t atime = a->atime64 != 0 ? a->atime64 : a->atime;
+    uint64_t mtime = a->mtime64 != 0 ? a->mtime64 : a->mtime;
+    return (B_value)sshQ_libQ_SftpAttributesG_new(
+        sftp_str(name), actStrFromCString(kind),
+        (int64_t)a->size, (int64_t)a->permissions,
+        (int64_t)a->uid, (int64_t)a->gid,
+        (int64_t)atime, (int64_t)mtime);
+}
+
+static sftp_run_t sftp_step_listdir(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    const char *path = op->cpath;
+    if (op->step == SFTP_STEP_START) {
+        sftp_dir dir = sftp_opendir(s->sftp, path);
+        if (dir == NULL) {
+            if (sftp_is_pending(s->sftp)) {
+                sftp_count_again();
+                return SFTP_RUN_AGAIN;
+            }
+            if (sftp_op_failed(s, op, "listdir", path) == SFTP_RUN_FATAL)
+                return SFTP_RUN_FATAL;
+            sftp_op_report(s->actor, op, op->error, NULL);
+            return SFTP_RUN_DONE;
+        }
+        op->dir = dir;
+        ACTON_STORE(op, op->entries, B_listD_new(0));
+        op->step = SFTP_STEP_LIST;
+    }
+    while (op->step == SFTP_STEP_LIST) {
+        sftp_attributes a = sftp_readdir(s->sftp, op->dir);
+        if (a != NULL) {
+            const char *name = a->name != NULL ? a->name : "";
+            if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+                B_list_base_append((B_list_base)op->entries, sftp_attributes_value(a, name));
+            sftp_attributes_free(a);
+            /* A packet of entries is read at a time; this bounds what one
+             * run converts */
+            if (!sftp_spend(s, 256))
+                return SFTP_RUN_AGAIN;
+            continue;
+        }
+        if (sftp_dir_eof(op->dir)) {
+            op->step = SFTP_STEP_CLOSE;
+            break;
+        }
+        if (sftp_is_pending(s->sftp)) {
+            sftp_count_again();
+            return SFTP_RUN_AGAIN;
+        }
+        /* sftp_readdir() reports a status other than the end of the list
+         * with SSH_FATAL ("Unknown error status"), but the reply was read
+         * whole: only a broken channel or session ends the session here. */
+        ssh_session session = s->client->session;
+        if (session == NULL || ssh_channel_is_closed(s->channel) || ssh_channel_is_eof(s->channel) ||
+            (ssh_get_status(session) & (SSH_CLOSED | SSH_CLOSED_ERROR)) ||
+            sftp_get_error(s->sftp) == SSH_FX_OK || sftp_get_error(s->sftp) == SSH_FX_BAD_MESSAGE) {
+            if (sftp_op_failed(s, op, "listdir", path) == SFTP_RUN_FATAL)
+                return SFTP_RUN_FATAL;
+        } else {
+            char buf[SFTP_ERRLEN];
+            snprintf(buf, sizeof(buf), "listdir %s: SFTP server: readdir failed [%s]",
+                     path, sftp_fx_name(sftp_get_error(s->sftp)));
+            sftp_op_set_error(op, buf);
+        }
+        op->step = SFTP_STEP_CLOSE;
+    }
+    if (op->dir != NULL) {
+        int rc = sftp_closedir(op->dir);
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            return SFTP_RUN_AGAIN;
+        }
+        /* sftp_closedir() freed the dir */
+        op->dir = NULL;
+        if (rc != SSH_OK && sftp_op_failed(s, op, "listdir (close)", path) == SFTP_RUN_FATAL)
+            return SFTP_RUN_FATAL;
+    }
+    sftp_op_report(s->actor, op, op->error, NULL);
+    return SFTP_RUN_DONE;
+}
+
+/* The operations made of one request */
+static sftp_run_t sftp_step_single(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    const char *path = op->cpath;
+    const char *what = "";
+    B_value result = B_None;
+    int failed = 0;
+    switch (op->kind) {
+    case SFTP_OP_STAT:
+    case SFTP_OP_LSTAT: {
+        what = op->kind == SFTP_OP_STAT ? "stat" : "lstat";
+        sftp_attributes a = op->kind == SFTP_OP_STAT ? sftp_stat(s->sftp, path)
+                                                      : sftp_lstat(s->sftp, path);
+        if (a == NULL) {
+            if (sftp_is_pending(s->sftp)) {
+                sftp_count_again();
+                return SFTP_RUN_AGAIN;
+            }
+            failed = 1;
+            break;
+        }
+        result = sftp_attributes_value(a, path);
+        sftp_attributes_free(a);
+        break;
+    }
+    case SFTP_OP_REALPATH: {
+        what = "realpath";
+        char *resolved = sftp_canonicalize_path(s->sftp, path);
+        if (resolved == NULL) {
+            if (sftp_is_pending(s->sftp)) {
+                sftp_count_again();
+                return SFTP_RUN_AGAIN;
+            }
+            failed = 1;
+            break;
+        }
+        result = (B_value)sftp_str(resolved);
+        ssh_string_free_char(resolved);
+        break;
+    }
+    default: {
+        int rc = SSH_ERROR;
+        switch (op->kind) {
+        case SFTP_OP_MKDIR:
+            what = "mkdir";
+            rc = sftp_mkdir(s->sftp, path, (mode_t)op->mode);
+            break;
+        case SFTP_OP_RMDIR:
+            what = "rmdir";
+            rc = sftp_rmdir(s->sftp, path);
+            break;
+        case SFTP_OP_REMOVE:
+            what = "remove";
+            rc = sftp_unlink(s->sftp, path);
+            break;
+        case SFTP_OP_RENAME:
+            what = "rename";
+            rc = sftp_rename(s->sftp, path, op->cpath2);
+            break;
+        default:
+            break;
+        }
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            return SFTP_RUN_AGAIN;
+        }
+        failed = rc != SSH_OK;
+        break;
+    }
+    }
+    if (failed && sftp_op_failed(s, op, what, path) == SFTP_RUN_FATAL)
+        return SFTP_RUN_FATAL;
+    sftp_op_report(s->actor, op, op->error, result);
+    return SFTP_RUN_DONE;
+}
+
+static sftp_run_t sftp_op_step(ssh_sftp_ctx *s, ssh_sftp_op *op) {
+    switch (op->kind) {
+    case SFTP_OP_PUT:
+    case SFTP_OP_GET:
+        return sftp_step_transfer(s, op);
+    case SFTP_OP_LISTDIR:
+        return sftp_step_listdir(s, op);
+    default:
+        return sftp_step_single(s, op);
+    }
+}
+
+/* Advance s as far as it goes without waiting */
+static void sftp_step(ssh_client_ctx *c, ssh_sftp_ctx *s) {
+    char errmsg[SFTP_ERRLEN];
+    if (s->state == SFTP_SESS_INIT) {
+        /* SFTP is request and reply. With Nagle's algorithm the end of a
+         * request that does not fill a segment waits for the ACK of the
+         * one before, which the server delays (40 ms on Linux): one
+         * request in flight then makes about 30 requests a second. */
+        if (!c->sftp_nodelay && c->fd >= 0) {
+            int one = 1;
+            if (setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0 && ssh_debug_enabled)
+                ssh_debug_log("sftp: TCP_NODELAY failed: %s", strerror(errno));
+            c->sftp_nodelay = 1;
+        }
+        s->channel = ssh_channel_new(c->session);
+        if (s->channel == NULL) {
+            sftp_finalize(s, "Failed to create SFTP channel");
+            return;
+        }
+        s->state = SFTP_SESS_OPENING;
+    }
+    if (s->state == SFTP_SESS_OPENING) {
+        int rc = ssh_channel_open_session(s->channel);
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            return;
+        }
+        if (rc != SSH_OK) {
+            format_session_error(c->session, "Failed to open SFTP channel", errmsg, sizeof(errmsg));
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        s->state = SFTP_SESS_SUBSYSTEM;
+    }
+    if (s->state == SFTP_SESS_SUBSYSTEM) {
+        int rc = ssh_channel_request_sftp(s->channel);
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            /* The peer sends nothing after its close, so no reply comes */
+            if (ssh_channel_is_closed(s->channel))
+                sftp_finalize(s, "SFTP channel closed by server");
+            return;
+        }
+        if (rc != SSH_OK) {
+            format_session_error(c->session, "SFTP subsystem request failed", errmsg, sizeof(errmsg));
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        s->sftp = sftp_new_channel(c->session, s->channel);
+        if (s->sftp == NULL) {
+            format_session_error(c->session, "Failed to create SFTP session", errmsg, sizeof(errmsg));
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        if (sftp_set_blocking(s->sftp, 0) != SSH_OK) {
+            format_session_error(c->session, "Failed to make the SFTP session non-blocking", errmsg, sizeof(errmsg));
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        s->state = SFTP_SESS_HANDSHAKE;
+    }
+    if (s->state == SFTP_SESS_HANDSHAKE) {
+        int rc = sftp_init(s->sftp);
+        if (rc == SSH_AGAIN) {
+            sftp_count_again();
+            return;
+        }
+        if (rc != SSH_OK) {
+            format_session_error(c->session, "SFTP init failed", errmsg, sizeof(errmsg));
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        s->read_chunk = s->chunk_size;
+        s->write_chunk = s->chunk_size;
+        sftp_limits_t limits = sftp_limits(s->sftp);
+        if (limits != NULL) {
+            if (limits->max_read_length > 0 && limits->max_read_length < s->read_chunk)
+                s->read_chunk = (uint32_t)limits->max_read_length;
+            if (limits->max_write_length > 0 && limits->max_write_length < s->write_chunk)
+                s->write_chunk = (uint32_t)limits->max_write_length;
+            sftp_limits_free(limits);
+        }
+        s->state = SFTP_SESS_READY;
+        if (ssh_debug_enabled)
+            ssh_debug_log("sftp ready: ctx=%p version=%d read_chunk=%u write_chunk=%u",
+                          (void *)s, sftp_server_version(s->sftp), s->read_chunk, s->write_chunk);
+        sftp_notify_open(s, NULL);
+    }
+    if (s->state != SFTP_SESS_READY)
+        return;
+    while (s->ops != NULL) {
+        ssh_sftp_op *op = s->ops;
+        sftp_run_t rc = sftp_op_step(s, op);
+        if (rc == SFTP_RUN_AGAIN)
+            return;
+        if (rc == SFTP_RUN_FATAL) {
+            /* Copied: finalize reports it after s->fatal may change */
+            snprintf(errmsg, sizeof(errmsg), "%s", s->fatal);
+            sftp_finalize(s, errmsg);
+            return;
+        }
+        ACTON_STORE(s, s->ops, op->next);
+        if (s->ops == NULL)
+            s->ops_tail = NULL;
+        op->next = NULL;
+        if (s->ops != NULL && !sftp_spend(s, 0))
+            return;
+    }
+    /* Idle: notice a server that has ended the session */
+    if (ssh_channel_is_closed(s->channel) || ssh_channel_is_eof(s->channel))
+        sftp_finalize(s, "SFTP channel closed by server");
+}
+
+static void sftp_drive(ssh_client_ctx *c, ssh_sftp_ctx *s) {
+    if (s->state == SFTP_SESS_CLOSED || c->state != CLIENT_STATE_READY || c->session == NULL)
+        return;
+    /* Used up its budget in this turn of the event loop */
+    if (s->yield)
+        return;
+    uint64_t start = sftp_now_ns();
+    s->budget = SFTP_STEP_BUDGET;
+    sftp_step(c, s);
+    sftp_count_step(sftp_now_ns() - start);
+}
+
+static void client_retire_sftp(ssh_client_ctx *c, ssh_sftp_ctx *s) {
+    ACTON_STORE(s, s->next, c->retired_sftps);
+    ACTON_STORE(c, c->retired_sftps, s);
+}
+
+static void client_drive_sftps(ssh_client_ctx *c) {
+    ssh_sftp_ctx *prev = NULL;
+    ssh_sftp_ctx *s = c->sftps;
+    while (s != NULL) {
+        ssh_sftp_ctx *next = s->next;
+        sftp_drive(c, s);
+        if (s->state == SFTP_SESS_CLOSED) {
+            if (prev != NULL) {
+                ACTON_STORE(prev, prev->next, next);
+            } else {
+                ACTON_STORE(c, c->sftps, next);
+            }
+            client_retire_sftp(c, s);
+        } else {
+            prev = s;
+        }
+        s = next;
+    }
+    /* Take turns: the session that went first goes last next time, since
+     * new requests wait while libssh still has data for the socket. */
+    if (c->sftps != NULL && c->sftps->next != NULL) {
+        ssh_sftp_ctx *first = c->sftps;
+        ssh_sftp_ctx *last = first;
+        while (last->next != NULL)
+            last = last->next;
+        ACTON_STORE(c, c->sftps, first->next);
+        ACTON_STORE(last, last->next, first);
+        first->next = NULL;
+    }
+}
+
+static void client_abort_sftps(ssh_client_ctx *c, const char *reason) {
+    ssh_sftp_ctx *s = c->sftps;
+    while (s != NULL) {
+        ssh_sftp_ctx *next = s->next;
+        sftp_finalize(s, reason);
+        client_retire_sftp(c, s);
+        s = next;
+    }
+    c->sftps = NULL;
+}
+
+static void client_free_retired_sftps(ssh_client_ctx *c) {
+    ssh_sftp_ctx *s = c->retired_sftps;
+    c->retired_sftps = NULL;
+    while (s != NULL) {
+        ssh_sftp_ctx *next = s->next;
+        s->next = NULL;
+        acton_free(s);
+        s = next;
+    }
+}
+
+/* Report the end of an operation that cannot run, with no context */
+static void sftp_reject_op(sshQ_libQ_Sftp sftp, ssh_sftp_op *op, const char *err) {
+    sftp_op_report(sftp, op, err, NULL);
+}
+
+/* A NUL-terminated GC copy of path, for libssh, which takes C strings, or
+ * NULL if path contains a NUL, where a C string would end. The copy lives
+ * as long as the operation that holds it. */
+static const char *sftp_path_cstring(B_str path) {
+    if (memchr(path->str, 0, (size_t)path->nbytes) != NULL)
+        return NULL;
+    char *copy = acton_malloc_atomic((size_t)path->nbytes + 1);
+    memcpy(copy, path->str, (size_t)path->nbytes);
+    copy[path->nbytes] = '\0';
+    return copy;
+}
+
+/* Queue op on the session of sftp and drive it. */
+static void sftp_submit(sshQ_libQ_Client self, sshQ_libQ_Sftp sftp, ssh_sftp_op *op) {
+    ssh_client_ctx *c = client_from_actor(self);
+    ssh_sftp_ctx *s = sftp_from_actor(sftp);
+    if (c == NULL || s == NULL || s->client != c || s->state == SFTP_SESS_CLOSED) {
+        sftp_reject_op(sftp, op, "SFTP session is closed");
+        return;
+    }
+    op->cpath = sftp_path_cstring(op->path);
+    if (op->cpath != NULL && op->kind == SFTP_OP_RENAME)
+        op->cpath2 = sftp_path_cstring(op->path2);
+    if (op->cpath == NULL || (op->kind == SFTP_OP_RENAME && op->cpath2 == NULL)) {
+        sftp_reject_op(sftp, op, "NUL byte in SFTP path");
+        return;
+    }
+    if (s->ops_tail != NULL) {
+        ACTON_STORE(s->ops_tail, s->ops_tail->next, op);
+    } else {
+        ACTON_STORE(s, s->ops, op);
+    }
+    ACTON_STORE(s, s->ops_tail, op);
+    if (c->state == CLIENT_STATE_READY)
+        client_drive(c);
+}
+
+static ssh_sftp_op *sftp_new_op(sftp_op_kind_t kind, B_str path, $action on_done) {
+    ssh_sftp_op *op = acton_calloc(1, sizeof(ssh_sftp_op));
+    op->kind = kind;
+    op->step = SFTP_STEP_START;
+    op->path = path;
+    op->on_done = on_done;
+    return op;
+}
+
+$R sshQ_libQ_ClientD__sftp_createG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                         $action on_open, $action on_close,
+                                         int64_t max_inflight, int64_t chunk_size) {
+    ssh_client_ctx *c = client_from_actor(self);
+    const char *err = NULL;
+    if (c == NULL)
+        err = "Client is closed";
+    else if (c->state == CLIENT_STATE_CLOSING || c->state == CLIENT_STATE_CLOSED ||
+             c->state == CLIENT_STATE_ERROR)
+        err = "Client is closed";
+    if (err != NULL) {
+        if (on_open) {
+            $action2 f = ($action2)on_open;
+            SSH_DELIVER(f, sftp, actStrFromCString(err));
+        }
+        return $R_CONT(c$cont, B_None);
+    }
+
+    ssh_sftp_ctx *s = acton_calloc(1, sizeof(ssh_sftp_ctx));
+    s->client = c;
+    s->actor = sftp;
+    s->state = SFTP_SESS_INIT;
+    if (max_inflight < 1)
+        max_inflight = 1;
+    if (max_inflight > SFTP_MAX_INFLIGHT)
+        max_inflight = SFTP_MAX_INFLIGHT;
+    if (chunk_size < SFTP_MIN_CHUNK)
+        chunk_size = SFTP_MIN_CHUNK;
+    if (chunk_size > SFTP_MAX_CHUNK)
+        chunk_size = SFTP_MAX_CHUNK;
+    s->max_inflight = (int)max_inflight;
+    s->chunk_size = (uint32_t)chunk_size;
+    s->on_open = ($action2)on_open;
+    s->on_close = ($action2)on_close;
+
+    s->next = c->sftps;
+    ACTON_STORE(c, c->sftps, s);
+    ACTON_STORE(sftp, sftp->_sftp, s);
+
+    if (c->state == CLIENT_STATE_READY)
+        client_drive(c);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_putG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                      B_str path, B_bytes data, int64_t mode, $action on_done) {
+    ssh_sftp_op *op = sftp_new_op(SFTP_OP_PUT, path, on_done);
+    op->data = data;
+    op->mode = mode;
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_getG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                      B_str path, $action on_data, $action on_done) {
+    ssh_sftp_op *op = sftp_new_op(SFTP_OP_GET, path, on_done);
+    op->on_data = on_data;
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_simpleG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                         int64_t kind, B_str path, B_str path2, int64_t mode,
+                                         $action on_done) {
+    sftp_op_kind_t k;
+    switch (kind) {
+    case SFTP_OP_MKDIR:
+    case SFTP_OP_RMDIR:
+    case SFTP_OP_REMOVE:
+    case SFTP_OP_RENAME:
+        k = (sftp_op_kind_t)kind;
+        break;
+    default:
+        k = SFTP_OP_MKDIR;
+        break;
+    }
+    ssh_sftp_op *op = sftp_new_op(k, path, on_done);
+    op->path2 = path2;
+    op->mode = mode;
+    if (k != (sftp_op_kind_t)kind) {
+        sftp_reject_op(sftp, op, "Unknown SFTP operation");
+        return $R_CONT(c$cont, B_None);
+    }
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_statG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                       B_str path, bool follow, $action on_done) {
+    ssh_sftp_op *op = sftp_new_op(follow ? SFTP_OP_STAT : SFTP_OP_LSTAT, path, on_done);
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_listdirG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                          B_str path, $action on_done) {
+    ssh_sftp_op *op = sftp_new_op(SFTP_OP_LISTDIR, path, on_done);
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_realpathG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp,
+                                           B_str path, $action on_done) {
+    ssh_sftp_op *op = sftp_new_op(SFTP_OP_REALPATH, path, on_done);
+    sftp_submit(self, sftp, op);
+    return $R_CONT(c$cont, B_None);
+}
+
+$R sshQ_libQ_ClientD__sftp_closeG_local(sshQ_libQ_Client self, $Cont c$cont, sshQ_libQ_Sftp sftp) {
+    ssh_client_ctx *c = client_from_actor(self);
+    ssh_sftp_ctx *s = sftp_from_actor(sftp);
+    if (c == NULL || s == NULL || s->client != c)
+        return $R_CONT(c$cont, B_None);
+    /* client_drive_sftps retires it */
+    sftp_finalize(s, "closed");
+    if (c->state == CLIENT_STATE_READY)
+        client_drive(c);
+    return $R_CONT(c$cont, B_None);
+}
+
+/* Like Channel's: it runs only once the actor no longer holds a context,
+ * see "Actor/GC/threading model" in the header comment. */
+$R sshQ_libQ_SftpD__cleanup_nativeG_local(sshQ_libQ_Sftp self, $Cont c$cont) {
+    ssh_sftp_ctx *s = sftp_from_actor(self);
+    if (s == NULL || s->state == SFTP_SESS_CLOSED)
+        return $R_CONT(c$cont, B_None);
+    ssh_client_ctx *c = s->client;
+    sftp_finalize(s, "collected");
+    if (c != NULL && c->state == CLIENT_STATE_READY)
+        client_drive(c);
+    return $R_CONT(c$cont, B_None);
+}
+
+sshQ_libQ_SftpStats sshQ_libQ_sftp_stats() {
+    return sshQ_libQ_SftpStatsG_new(
+        (int64_t)__atomic_load_n(&sftp_stat_steps, __ATOMIC_RELAXED),
+        (int64_t)__atomic_load_n(&sftp_stat_again, __ATOMIC_RELAXED),
+        (int64_t)__atomic_load_n(&sftp_stat_max_step_ns, __ATOMIC_RELAXED),
+        (int64_t)__atomic_load_n(&sftp_stat_total_step_ns, __ATOMIC_RELAXED));
 }
 
 // --- Server implementation
@@ -5214,6 +6480,11 @@ B_NoneType sshQ_libQ_ClientD___resume__(sshQ_libQ_Client self) {
 }
 
 B_NoneType sshQ_libQ_ChannelD___resume__(sshQ_libQ_Channel self) {
+    self->$class->_resume(self);
+    return B_None;
+}
+
+B_NoneType sshQ_libQ_SftpD___resume__(sshQ_libQ_Sftp self) {
     self->$class->_resume(self);
     return B_None;
 }

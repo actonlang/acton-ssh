@@ -2,8 +2,9 @@
 //
 // libssh is consumed as a pure-source dependency (see build.zig.zon): the
 // upstream tree carries no build.zig of its own, so this file owns all of the
-// build configuration while the library source comes from the acton-0.12.2
-// branch of actonlang/libssh.
+// build configuration while the library source comes from the
+// non_blocking_sftp_0.12.2 branch of actonlang/libssh: the acton-0.12.2
+// branch plus an opt-in non-blocking SFTP client (sftp_set_blocking()).
 //
 // libssh's crypto backend is mbedtls. We compile against Acton's mbedtls
 // headers — located via the -Dacton_sysdeps build option from Build.act,
@@ -161,7 +162,7 @@ pub fn build(b: *std.Build) void {
             .WITH_GSSAPI = false,
             .WITH_ZLIB = true,
             .WITH_FIDO2 = false,
-            .WITH_SFTP = false,
+            .WITH_SFTP = true,
             .WITH_SERVER = with_server,
             .WITH_EXEC = true,
             .WITH_GEX = true,
@@ -258,6 +259,9 @@ pub fn build(b: *std.Build) void {
         "src/config_parser.c",
         "src/token.c",
         "src/pki_ed25519_common.c",
+        "src/sftp.c",
+        "src/sftp_aio.c",
+        "src/sftp_common.c",
     }) catch unreachable;
 
     if (with_server) {
@@ -265,6 +269,9 @@ pub fn build(b: *std.Build) void {
             "src/server.c",
             "src/bind.c",
             "src/bind_config.c",
+            // With WITH_SERVER, sftp.c has server entry points that call
+            // into it.
+            "src/sftpserver.c",
         }) catch unreachable;
     }
 
